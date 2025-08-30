@@ -3,6 +3,148 @@ import math
 import pandas as pd
 from datetime import datetime
 import yfinance as yf
+import logging
+
+# Importa cliente Brapi e configurações
+try:
+    from brapi_client import brapi_client, get_brapi_info
+    BRAPI_AVAILABLE = True
+except ImportError:
+    BRAPI_AVAILABLE = False
+    def get_brapi_info(ticker):
+        return {}
+
+# Importa configurações
+try:
+    from config import CACHE_CONFIG, API_CONFIG, DATA_FILES
+except ImportError:
+    # Fallback se config não existir
+    CACHE_CONFIG = {'cotacoes': 300, 'dividendos': 3600, 'fundamentals': 1800}
+    API_CONFIG = {'timeout': 10, 'max_retries': 3}
+    DATA_FILES = {'dividendos_recebidos': 'dividendos_recebidos.csv'}
+
+# Cria diretório de logs se não existir
+import os
+os.makedirs('logs', exist_ok=True)
+
+# Configuração de logging melhorada
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('logs/app.log', encoding='utf-8'),
+        logging.StreamHandler()
+    ]
+)
+
+# Importa o gerenciador de banco de dados
+try:
+    from database import DatabaseManager
+    DATABASE_AVAILABLE = True
+except ImportError:
+    DATABASE_AVAILABLE = False
+    st.error("Módulo de banco de dados não encontrado. A aplicação não pode funcionar.")
+
+# Função para inicializar o DB com cache do Streamlit
+@st.cache_resource
+def get_db_manager():
+    db = DatabaseManager()
+    db.init_database_if_needed()
+    return db
+
+# Limpa o cache se necessário
+if 'db_cache_cleared' not in st.session_state:
+    get_db_manager.clear()
+    st.session_state.db_cache_cleared = True
+
+# Obtém a instância única do gerenciador de banco de dados
+if DATABASE_AVAILABLE:
+    db_manager = get_db_manager()
+
+# Modo profissional ativado
+PROFESSIONAL_MODE = True
+
+# Professional imports
+try:
+    from config.database import get_db, engine, Base
+    from services.cache_service import cache
+    from services.security_service import security
+    from services.rate_limiter import rate_limiter
+    
+    # Create tables
+    Base.metadata.create_all(bind=engine)
+    
+    PROFESSIONAL_FEATURES = True
+except ImportError as e:
+    import logging
+    logger = logging.getLogger(__name__)
+    logger.warning(f"Professional features not available: {e}")
+    PROFESSIONAL_FEATURES = False
+
+# Importa análise de mercado
+try:
+    from market_analysis import render_market_analysis
+    MARKET_ANALYSIS_AVAILABLE = True
+except ImportError:
+    MARKET_ANALYSIS_AVAILABLE = False
+    def render_market_analysis():
+        st.error("Módulo de análise de mercado não disponível")
+
+# Importa calculadora de renda fixa
+try:
+    from renda_fixa_calculator import render_renda_fixa_calculator
+    RENDA_FIXA_AVAILABLE = True
+except ImportError:
+    RENDA_FIXA_AVAILABLE = False
+    def render_renda_fixa_calculator():
+        st.error("Módulo da calculadora de renda fixa não disponível")
+
+# Importa calculadora de juros compostos
+try:
+    from juros_compostos_calculator import render_juros_compostos_calculator
+    JUROS_COMPOSTOS_AVAILABLE = True
+except ImportError:
+    JUROS_COMPOSTOS_AVAILABLE = False
+    def render_juros_compostos_calculator():
+        st.error("Módulo da calculadora de juros compostos não disponível")
+
+# Importa calculadora de juros compostos
+try:
+    from juros_compostos_calculator import render_juros_compostos_calculator
+    JUROS_COMPOSTOS_AVAILABLE = True
+except ImportError:
+    JUROS_COMPOSTOS_AVAILABLE = False
+    def render_juros_compostos_calculator():
+        st.error("Módulo da calculadora de juros compostos não disponível")
+
+# Importa funções do dashboard
+try:
+    from dashboard_utils import _gerar_analise_inteligente_carteira
+except ImportError:
+    def _gerar_analise_inteligente_carteira(posicao_atual_df, dados_carteira):
+        return None
+
+# Importa funções de alocação
+try:
+    from alocacao_utils import (
+        salvar_alocacao_ideal_usuario, 
+        salvar_aporte_historico, 
+        carregar_historico_aportes,
+        calcular_distribuicao_aporte_inteligente
+    )
+except ImportError:
+    def salvar_alocacao_ideal_usuario(email_usuario, df_alocacao):
+        st.error("Função de alocação não disponível")
+    def salvar_aporte_historico(email_usuario, valor, distribuicao, tipo="Aporte Manual"):
+        return False
+    def carregar_historico_aportes(email_usuario):
+        return pd.DataFrame()
+    def calcular_distribuicao_aporte_inteligente(*args, **kwargs):
+        return None
+
+
+
+logger = logging.getLogger(__name__)
 import os
 import smtplib
 from email.mime.text import MIMEText
@@ -52,6 +194,51 @@ except:
         locale.setlocale(locale.LC_ALL, 'Portuguese_Brazil.1252')
     except:
         pass
+
+@st.cache_data(ttl=CACHE_CONFIG.get('cotacoes', 300))
+def obter_dados_ativo(ticker, usar_brapi=True):
+    """Obtém dados de um ativo usando Brapi ou Yahoo Finance"""
+    def normalize_timezone(series):
+        if hasattr(series, 'index') and hasattr(series.index, 'tz') and series.index.tz is not None:
+            return series.tz_localize(None)
+        return series
+    
+    def validar_ticker(ticker):
+        return bool(ticker and isinstance(ticker, str) and len(ticker) > 0)
+    
+    if not validar_ticker(ticker):
+        return {}
+    
+    try:
+        if usar_brapi and BRAPI_AVAILABLE:
+            # Tenta primeiro com Brapi
+            info = get_brapi_info(ticker)
+            if info and info.get('currentPrice'):
+                return info
+        
+        # Fallback para Yahoo Finance
+        ticker_obj = yf.Ticker(ticker)
+        info = ticker_obj.info
+        
+        # Adiciona dividendos se não existir
+        if 'dividendos' not in info:
+            try:
+                dividendos = ticker_obj.dividends
+                info['dividendos'] = normalize_timezone(dividendos)
+            except (ConnectionError, TimeoutError) as e:
+                logger.warning(f"Erro de conexão ao buscar dividendos para {ticker}: {e}")
+                info['dividendos'] = pd.Series()
+            except Exception as e:
+                logger.error(f"Erro inesperado ao buscar dividendos para {ticker}: {e}")
+                info['dividendos'] = pd.Series()
+        
+        return info
+    except (ConnectionError, TimeoutError) as e:
+        logger.warning(f"Erro de conexão para {ticker}: {e}")
+        return {}
+    except Exception as e:
+        logger.error(f"Erro inesperado ao obter dados para {ticker}: {e}")
+        return {}
 
 def formatar_real(valor):
     """Formata valor em real brasileiro."""
@@ -154,8 +341,12 @@ def calcular_numero_graham(info: dict):
         resultado["margem_seguranca_%"] = margem_seguranca
 
         return resultado
+    except (KeyError, ValueError, TypeError) as e:
+        logger.error(f"Erro nos dados para Número Graham {ticker}: {e}")
+        return {"erro": f"Erro nos dados: {str(e)}"}
     except Exception as e:
-        return {"erro": "Dados indisponíveis no momento, tente novamente mais tarde."}
+        logger.error(f"Erro inesperado em Número Graham {ticker}: {e}")
+        return {"erro": f"Erro inesperado: {str(e)}"}
 
 def calcular_preco_teto_bazin(info: dict):
     """[MODELO 3] Calcula o Preço-Teto de Bazin, usando a média dos dividendos dos últimos 5 anos."""
@@ -164,7 +355,7 @@ def calcular_preco_teto_bazin(info: dict):
         dividendos_hist = info.get('dividendos')
         preco_atual = info.get('currentPrice') or info.get('regularMarketPrice')
 
-        if dividendos_hist is None or dividendos_hist.empty:
+        if dividendos_hist is None or (hasattr(dividendos_hist, 'empty') and dividendos_hist.empty):
             return {"erro": f"O modelo de Bazin não se aplica. A empresa '{ticker}' não tem histórico de dividendos."}
 
         # Garante que os datetimes sejam timezone-naive para evitar erros de comparação.
@@ -177,29 +368,32 @@ def calcular_preco_teto_bazin(info: dict):
         hoje = pd.to_datetime('today').normalize() # .normalize() zera a hora e mantém naive
         cinco_anos_atras = hoje - pd.DateOffset(years=5)
         
-        dividendos_5a = dividendos_hist_naive[dividendos_hist_naive.index > cinco_anos_atras]
+        dividendos_periodo = dividendos_hist_naive[dividendos_hist_naive.index >= cinco_anos_atras]
         
-        if dividendos_5a.empty:
-            return {"erro": f"O modelo de Bazin não se aplica. A empresa '{ticker}' não pagou dividendos nos últimos 5 anos."}
-
-        soma_dividendos_5a = dividendos_5a.sum()
-        media_anual_dividendos = soma_dividendos_5a / 5
-
-        preco_teto = media_anual_dividendos / 0.06
-
+        if len(dividendos_periodo) == 0:
+            return {"erro": f"Não há dividendos suficientes nos últimos 5 anos para '{ticker}'."}
+        
+        dividendo_medio_anual = dividendos_periodo.sum() / 5
+        dividend_yield_desejado = 0.06  # 6% ao ano
+        preco_teto = dividendo_medio_anual / dividend_yield_desejado
+        
         resultado = {
             "ticker": ticker,
-            "modelo": "Preço-Teto Bazin (Média 5A)",
+            "modelo": "Preço-Teto de Bazin",
             "valor_calculado": preco_teto,
             "preco_atual": preco_atual,
-            "media_dividendo_anual_5a": media_anual_dividendos
+            "dividendo_medio_anual": dividendo_medio_anual,
+            "dividend_yield_desejado_%": dividend_yield_desejado * 100
         }
-
+        
         margem_seguranca = ((preco_teto - preco_atual) / preco_atual) * 100
         resultado["margem_seguranca_%"] = margem_seguranca
+        
         return resultado
-    except Exception:
-        return {"erro": "Dados indisponíveis no momento, tente novamente mais tarde."}
+        
+    except Exception as e:
+        logger.error(f"Erro em Preço-Teto Bazin {ticker}: {e}")
+
 
 def calcular_preco_teto_fii(info: dict, dy_desejado: float):
     """[MODELO 4] Calcula o Preço-Teto para FIIs com base no DY desejado."""
@@ -226,8 +420,49 @@ def calcular_preco_teto_fii(info: dict, dy_desejado: float):
         margem_seguranca = ((preco_teto - preco_atual) / preco_atual) * 100
         resultado["margem_seguranca_%"] = margem_seguranca
         return resultado
-    except Exception:
-        return {"erro": "Dados indisponíveis no momento, tente novamente mais tarde."}
+    except (KeyError, ValueError, TypeError, ZeroDivisionError) as e:
+        return {"erro": f"Erro nos dados: {str(e)}"}
+    except Exception as e:
+        return {"erro": f"Erro inesperado: {str(e)}"}
+
+def calcular_yield_on_cost(info: dict, preco_compra: float):
+    """[MODELO 5] Calcula o Yield on Cost baseado no preço de compra original."""
+    try:
+        ticker = info.get('symbol')
+        preco_atual = info.get('currentPrice') or info.get('regularMarketPrice')
+        dividendo_anual = info.get('trailingAnnualDividendRate')
+
+        if dividendo_anual is None or dividendo_anual <= 0:
+            return {"erro": f"Não foi possível encontrar o dividendo anualizado para '{ticker}'. O YoC não pode ser calculado."}
+        
+        if preco_compra <= 0:
+            return {"erro": "O preço de compra deve ser maior que zero."}
+
+        # YoC = (Dividendo Anual Atual / Preço de Compra Original) * 100
+        yield_on_cost = (dividendo_anual / preco_compra) * 100
+        
+        # DY atual para comparação
+        dy_atual = (dividendo_anual / preco_atual) * 100 if preco_atual > 0 else 0
+        
+        # Crescimento dos dividendos em relação ao investimento original
+        crescimento_dividendos = yield_on_cost - dy_atual
+
+        resultado = {
+            "ticker": ticker,
+            "modelo": "Yield on Cost (YoC)",
+            "valor_calculado": yield_on_cost,
+            "preco_compra_original": preco_compra,
+            "preco_atual": preco_atual,
+            "dividendo_anual_atual": dividendo_anual,
+            "dy_atual_%": dy_atual,
+            "crescimento_dividendos_%": crescimento_dividendos
+        }
+
+        return resultado
+    except (KeyError, ValueError, TypeError, ZeroDivisionError) as e:
+        return {"erro": f"Erro nos dados: {str(e)}"}
+    except Exception as e:
+        return {"erro": f"Erro inesperado: {str(e)}"}
 
 @st.cache_resource(ttl=3600) # Cache o objeto Ticker por 1 hora
 def _get_yf_ticker_resource(ticker: str):
@@ -288,8 +523,95 @@ def obter_dados_acao(ticker: str):
         }
         return dados
 
+    except (ConnectionError, TimeoutError) as e:
+        logger.error(f"Erro de conexão ao buscar dados para {ticker}: {e}")
+        return {"erro": "Erro de conexão. Verifique sua internet e tente novamente."}
+    except (KeyError, ValueError, TypeError) as e:
+        logger.error(f"Erro nos dados para {ticker}: {e}")
+        return {"erro": f"Erro nos dados do ticker: {str(e)}"}
     except Exception as e:
-        return {"erro": "Dados indisponíveis no momento, tente novamente mais tarde."}
+        logger.error(f"Erro inesperado ao obter dados para {ticker}: {e}")
+        return {"erro": f"Erro inesperado: {str(e)}"}
+
+def analise_saude_financeira(dados_acao: dict):
+    """Calcula um score de saúde financeira para a empresa."""
+    score, max_score, justificativas = 0, 100, []
+
+    # 1. Lucratividade (até 30 pontos)
+    roe = dados_acao.get('returnOnEquity')
+    if roe is not None:
+        if roe > 0.20: score += 30; justificativas.append(f"✅ ROE Excelente ({roe:.1%})")
+        elif roe > 0.10: score += 15; justificativas.append(f"✅ ROE Bom ({roe:.1%})")
+        else: justificativas.append(f"⚠️ ROE baixo ou negativo ({roe:.1%})")
+    else: justificativas.append("⚪ ROE não disponível")
+
+    # 2. Endividamento (até 30 pontos)
+    debt_to_equity = dados_acao.get('debtToEquity')
+    if debt_to_equity is not None:
+        if debt_to_equity < 0.5: score += 30; justificativas.append(f"✅ Dívida/PL Baixa ({debt_to_equity:.2f})")
+        elif debt_to_equity < 1.0: score += 15; justificativas.append(f"✅ Dívida/PL Controlada ({debt_to_equity:.2f})")
+        else: justificativas.append(f"⚠️ Dívida/PL Alta ({debt_to_equity:.2f})")
+    else: justificativas.append("⚪ Dívida/PL não disponível")
+
+    # 3. Valuation (até 20 pontos)
+    pe = dados_acao.get('trailingPE')
+    if pe is not None and pe > 0:
+        if pe < 15: score += 20; justificativas.append(f"✅ P/L atrativo ({pe:.2f})")
+        elif pe < 25: score += 10; justificativas.append(f"✅ P/L razoável ({pe:.2f})")
+        else: justificativas.append(f"⚠️ P/L elevado ({pe:.2f})")
+    else: justificativas.append("⚪ P/L não disponível ou negativo")
+
+    # 4. Dividendos (até 20 pontos)
+    dy = dados_acao.get('dividendYield')
+    if dy is not None and dy > 0:
+        if dy > 0.05: score += 20; justificativas.append(f"✅ Dividend Yield alto ({dy:.1%})")
+        elif dy > 0.02: score += 10; justificativas.append(f"✅ Paga dividendos ({dy:.1%})")
+    else: justificativas.append("⚪ Não paga dividendos ou dado indisponível")
+
+    score_final = int((score / max_score) * 100)
+    if score_final >= 75: nivel, cor = "Excelente", "green"
+    elif score_final >= 50: nivel, cor = "Boa", "blue"
+    elif score_final >= 25: nivel, cor = "Regular", "orange"
+    else: nivel, cor = "Fraca", "red"
+    return {"score": score_final, "nivel": nivel, "cor": cor, "justificativas": justificativas}
+
+@st.cache_data(ttl=3600)
+def obter_comparacao_setor(ticker_principal, setor):
+    """Busca dados de concorrentes do mesmo setor para comparação."""
+    concorrentes_map = {
+        'Financial Services': ['ITUB4.SA', 'BBDC4.SA', 'SANB11.SA', 'BBAS3.SA'],
+        'Basic Materials': ['VALE3.SA', 'GGBR4.SA', 'CSNA3.SA', 'SUZB3.SA'],
+        'Energy': ['PETR4.SA', 'PRIO3.SA', 'UGPA3.SA', 'RRRP3.SA'],
+        'Utilities': ['ELET3.SA', 'CMIG4.SA', 'CPLE6.SA', 'SBSP3.SA'],
+        'Technology': ['AAPL', 'MSFT', 'GOOGL', 'NVDA'],
+        'Consumer Cyclical': ['MGLU3.SA', 'VVAR3.SA', 'LREN3.SA', 'AMZN']
+    }
+    if setor not in concorrentes_map:
+        return pd.DataFrame(), "Setor não mapeado para comparação."
+
+    tickers_para_buscar = [t for t in concorrentes_map[setor] if t != ticker_principal][:3]
+    tickers_para_buscar.insert(0, ticker_principal)
+
+    dados_comparativos = []
+    for ticker in tickers_para_buscar:
+        try:
+            info = obter_dados_acao(ticker)
+            if "erro" not in info:
+                dados_comparativos.append({
+                    'Ticker': ticker.replace('.SA', ''),
+                    'P/L': info.get('trailingPE'),
+                    'P/VP': info.get('priceToBook'),
+                    'DY (%)': (info.get('dividendYield') or 0) * 100,
+                    'ROE (%)': (info.get('returnOnEquity') or 0) * 100,
+                    'Dív/PL': info.get('debtToEquity')
+                })
+        except Exception: continue
+
+    if not dados_comparativos:
+        return pd.DataFrame(), "Não foi possível obter dados dos concorrentes."
+
+    df = pd.DataFrame(dados_comparativos).set_index('Ticker')
+    return df.round(2), None
 
 def exibir_resultados_comparativos(resultados: list):
     """Exibe os resultados dos diferentes modelos em colunas para comparação."""
@@ -305,13 +627,22 @@ def exibir_resultados_comparativos(resultados: list):
         for i, res in enumerate(sucessos):
             with cols[i]:
                 st.subheader(res['modelo'])
-                st.metric(
-                    label="Valor Calculado",
-                    value=formatar_real(res['valor_calculado']),
-                    delta=f"{res['margem_seguranca_%']:.2f}% vs Preço Atual",
-                    delta_color="normal"
-                )
-                st.metric(label="Preço Atual", value=formatar_real(res['preco_atual']))
+                if res['modelo'] == "Yield on Cost (YoC)":
+                    st.metric(
+                        label="Yield on Cost",
+                        value=f"{res['valor_calculado']:.2f}%",
+                        delta=f"{res['crescimento_dividendos_%']:+.2f}% vs DY Atual",
+                        delta_color="normal"
+                    )
+                    st.metric(label="DY Atual", value=f"{res['dy_atual_%']:.2f}%")
+                else:
+                    st.metric(
+                        label="Valor Calculado",
+                        value=formatar_real(res['valor_calculado']),
+                        delta=f"{res['margem_seguranca_%']:.2f}% vs Preço Atual",
+                        delta_color="normal"
+                    )
+                    st.metric(label="Preço Atual", value=formatar_real(res['preco_atual']))
                 
                 with st.expander("Detalhes"):
                     details_to_show = res.copy()
@@ -325,8 +656,12 @@ def exibir_resultados_comparativos(resultados: list):
                         label = chave.replace('_', ' ').replace('%', '').title()
                         if chave.endswith("_%"):
                             st.markdown(f"**{label}:** `{valor:.2f}%`")
-                        elif isinstance(valor, float):
+                        elif isinstance(valor, float) and 'preco' in chave.lower():
                             st.markdown(f"**{label}:** `{formatar_real(valor)}`")
+                        elif isinstance(valor, float) and 'dividendo' in chave.lower():
+                            st.markdown(f"**{label}:** `{formatar_real(valor)}`")
+                        elif isinstance(valor, float):
+                            st.markdown(f"**{label}:** `{valor:.2f}`")
                         else:
                             st.markdown(f"**{label}:** `{valor}`")
 
@@ -615,7 +950,7 @@ def filtrar_acoes_por_criterios_teva():
 
             net_income_5y = net_income_series.head(5) # Get last 5 annual net incomes
             
-            if net_income_5y.empty or any(pd.isna(ni) or ni <= 0 for ni in net_income_5y):
+            if net_income_5y.empty or net_income_5y.isna().any() or (net_income_5y <= 0).any():
                 reasons_for_exclusion_this_ticker.append("Lucro Líquido não positivo nos últimos 5 anos ou dados ausentes.")
                 exclusion_reasons[ticker] = reasons_for_exclusion_this_ticker
                 continue
@@ -728,49 +1063,69 @@ def iniciar_analise():
 
 # --- Funções de Usuário ---
 USERS_FILE = "usuarios.csv"
-
 def salvar_usuario(email, senha, nome, data_nascimento):
-    if not os.path.exists(USERS_FILE):
-        df = pd.DataFrame(columns=["email", "senha", "nome", "data_nascimento"])
-        df.to_csv(USERS_FILE, index=False)
-    df = pd.read_csv(USERS_FILE)
-    if email in df["email"].values:
+    """Salva um novo usuário no banco de dados de forma segura."""
+    if not DATABASE_AVAILABLE:
+        st.error("Banco de dados indisponível.")
         return False
-    # Gera hash seguro da senha
-    senha_hash = bcrypt.hashpw(senha.encode(), bcrypt.gensalt()).decode()
-    novo_usuario = pd.DataFrame([{"email": email, "senha": senha_hash, "nome": nome, "data_nascimento": data_nascimento}])
-    df = pd.concat([df, novo_usuario], ignore_index=True)
-    df.to_csv(USERS_FILE, index=False)
-    return True
+    
+    # A nova função create_user agora lida com a verificação de e-mail existente
+    # e retorna o ID do usuário se for bem-sucedida, ou None se falhar.
+    user_id = db_manager.create_user(email, senha, nome, data_nascimento)
+    
+    if user_id:
+        # Opcional: Log de auditoria, se você tiver essa função
+        # db_manager.log_audit(user_id, "CREATE_USER", "usuarios", ip_address=st.session_state.get('client_ip'))
+        return True
+    else:
+        # A falha pode ser por e-mail duplicado ou outro erro de DB
+        # A mensagem de "e-mail já cadastrado" será tratada na página de criação de conta
+        return False
 
 def autenticar_usuario(email, senha):
-    if not os.path.exists(USERS_FILE):
-        return False
-    df = pd.read_csv(USERS_FILE)
-    usuario_data = df[df["email"] == email]
-    if usuario_data.empty:
-        return False
+    """Autentica um usuário comparando a senha com o hash no banco de dados."""
+    print("--- Tentando autenticar ---")
+    print(f"E-mail recebido: {email}")
 
-    senha_hash_salva = usuario_data.iloc[0]["senha"]
-
-    # Garante que a senha salva é uma string válida antes de tentar decodificar
-    if not isinstance(senha_hash_salva, str):
+    if not DATABASE_AVAILABLE:
+        st.error("Banco de dados indisponível.")
         return False
 
+    user_data = db_manager.get_user_by_email(email)
+    if not user_data:
+        print("Usuário NÃO encontrado no banco de dados.")
+        return False
+    
+    print("Usuário encontrado no banco de dados.")
+    
     try:
-        return bcrypt.checkpw(senha.encode('utf-8'), senha_hash_salva.encode('utf-8'))
-    except ValueError:
-        # Se o hash salvo for inválido (ex: senha antiga em texto plano), o login falha.
+        # Pega a senha hash do banco de dados
+        senha_hash_salva = user_data['senha_hash']
+        print(f"Hash salvo no banco: {senha_hash_salva}")
+        
+        # Codifica a senha digitada e o hash salvo para bytes, como o bcrypt espera
+        senha_digitada_bytes = senha.encode('utf-8')
+        senha_hash_salva_bytes = senha_hash_salva.encode('utf-8')
+        
+        print("Verificando a correspondência da senha...")
+        # Compara as senhas
+        if bcrypt.checkpw(senha_digitada_bytes, senha_hash_salva_bytes):
+            print(">>> SUCESSO: Senha corresponde!")
+            return True
+        else:
+            print(">>> FALHA: Senha NÃO corresponde.")
+            return False
+            
+    except Exception as e:
+        print(f"!!! ERRO durante a verificação da senha: {e}")
         return False
 
 def obter_dados_usuario(email):
-    if not os.path.exists(USERS_FILE):
+    """Obtém os dados de um usuário do banco de dados."""
+    if not DATABASE_AVAILABLE:
         return None
-    df = pd.read_csv(USERS_FILE)
-    usuario_data = df[df["email"] == email]
-    if not usuario_data.empty:
-        return usuario_data.iloc[0]
-    return None
+    user_data = db_manager.get_user_by_email(email)
+    return dict(user_data) if user_data else None
 
 def enviar_email(destinatario, assunto, corpo):
     try:
@@ -796,16 +1151,33 @@ def enviar_email(destinatario, assunto, corpo):
             st.warning("⚠️ Credenciais de e-mail não configuradas. Configure em .streamlit/secrets.toml")
             return False, "Credenciais não configuradas"
         
-        st.info(f"📧 Tentando enviar e-mail para {destinatario}...")
+        # Debug das credenciais (sem expor a senha)
+        st.info(f"📧 Tentando enviar e-mail de {remetente} para {destinatario}...")
+        
+        # Valida formato do e-mail
+        if '@' not in destinatario or '@' not in remetente:
+            st.error("❌ Formato de e-mail inválido")
+            return False, "Formato de e-mail inválido"
         
         msg = MIMEText(corpo, 'plain', 'utf-8')
         msg["Subject"] = assunto
         msg["From"] = remetente
         msg["To"] = destinatario
 
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-            server.login(remetente, senha_email)
-            server.sendmail(remetente, destinatario, msg.as_string())
+        # Configuração SMTP mais robusta
+        try:
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as server:
+                server.set_debuglevel(0)  # Desabilita debug para produção
+                server.login(remetente, senha_email)
+                server.sendmail(remetente, destinatario, msg.as_string())
+        except smtplib.SMTPAuthenticationError as auth_error:
+            # Erro específico de autenticação
+            if "Username and Password not accepted" in str(auth_error):
+                st.error("❌ Credenciais inválidas. Verifique se a senha de app está correta.")
+                return False, "Credenciais inválidas"
+            else:
+                st.error(f"❌ Erro de autenticação: {str(auth_error)}")
+                return False, f"Erro de autenticação: {str(auth_error)}"
         
         st.success("✅ E-mail enviado com sucesso!")
         return True, None
@@ -822,9 +1194,13 @@ def enviar_email(destinatario, assunto, corpo):
 
 def pagina_login():
     st.subheader("Login")
+    
+    # Aviso sobre conta de teste
+    st.info("📝 **Conta de Teste Disponível:**\n\n📧 **E-mail:** teste@dinheirosmart.com\n\n🔑 **Senha:** teste123")
+    
     with st.form("form_login"):
-        email = st.text_input("E-mail", key="login_email", autocomplete="email")
-        senha = st.text_input("Senha", type="password", key="login_senha", autocomplete="current-password")
+        email = st.text_input("E-mail", value="teste@dinheirosmart.com", key="login_email", autocomplete="email")
+        senha = st.text_input("Senha", value="teste123", type="password", key="login_senha", autocomplete="current-password")
         submit = st.form_submit_button("Entrar", use_container_width=True)
         if submit:
             if autenticar_usuario(email, senha):
@@ -894,61 +1270,290 @@ def pagina_recuperar_senha():
 # --- Funções da Carteira ---
 CARTEIRA_FILE = "carteira.csv"
 
-def adicionar_ativo_carteira(email_usuario, ticker, quantidade, preco_compra, data_compra, tipo):
-    """Adiciona um novo ativo ao arquivo CSV da carteira."""
-    if not os.path.exists(CARTEIRA_FILE):
-        df = pd.DataFrame(columns=["email_usuario", "ticker", "quantidade", "preco_compra", "data_compra", "tipo"])
-        df.to_csv(CARTEIRA_FILE, index=False)
-    
-    df = pd.read_csv(CARTEIRA_FILE)
-    
-    novo_ativo = pd.DataFrame([{"email_usuario": email_usuario, "ticker": ticker, "quantidade": quantidade, "preco_compra": preco_compra, "data_compra": data_compra.strftime('%Y-%m-%d'), "tipo": tipo}])
-    df = pd.concat([df, novo_ativo], ignore_index=True)
-    df.to_csv(CARTEIRA_FILE, index=False)
-    return True
+def adicionar_ativo_carteira(carteira_id, ticker, quantidade, preco_compra, data_compra, tipo):
+    """Adiciona um novo ativo ao banco de dados."""
+    return db_manager.add_transaction(carteira_id, ticker, quantidade, preco_compra, data_compra, tipo)
 
-def carregar_carteira_usuario(email_usuario):
-    """Carrega os ativos da carteira de um usuário específico."""
-    if not os.path.exists(CARTEIRA_FILE):
-        return pd.DataFrame()
+def carregar_carteira_usuario(carteira_id):
+    """Carrega os ativos da carteira de um usuário específico do banco de dados."""
+    return db_manager.get_carteira_transacoes(carteira_id)
+
+def atualizar_ativo_carteira(transacao_id, ticker, quantidade, preco_compra, data_compra, tipo):
+    """Atualiza uma transação existente no banco de dados."""
+    return db_manager.update_transaction(transacao_id, ticker, quantidade, preco_compra, data_compra, tipo)
+
+def remover_ativo_carteira(transacao_id):
+    """Remove uma transação do banco de dados."""
+    return db_manager.delete_transaction(transacao_id)
+
+def criar_card_metrica_moderno(titulo, valor, icone, cor, delta=None, delta_cor="normal"):
+    """Cria um card moderno e visual para exibir métricas no dashboard."""
+    delta_html = ""
+    if delta:
+        cor_delta = "#28a745" if delta_cor == "normal" else "#dc3545" if delta_cor == "inverse" else "#6c757d"
+        delta_html = f"<div style='font-size: 1rem; color: {cor_delta}; margin-top: 5px;'>{delta}</div>"
     
-    df = pd.read_csv(CARTEIRA_FILE, parse_dates=['data_compra'])
-    return df[df["email_usuario"] == email_usuario].copy()
+    return f"""
+    <div style='
+        background: linear-gradient(135deg, {cor}20, {cor}05);
+        border-left: 5px solid {cor};
+        padding: 20px;
+        border-radius: 12px;
+        box-shadow: 0 4px 15px rgba(0,0,0,0.05);
+        height: 150px;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+    '>
+        <div>
+            <span style='font-size: 1.5rem; margin-right: 10px;'>{icone}</span>
+            <span style='color: #4A5568; font-size: 1rem; font-weight: 500;'>{titulo}</span>
+        </div>
+        <div>
+            <div style='font-size: 2rem; font-weight: bold; color: {cor};'>{valor}</div>
+            {delta_html}
+        </div>
+    </div>
+    """
 
-def atualizar_ativo_carteira(email_usuario, index_transacao, ticker, quantidade, preco_compra, data_compra, tipo):
-    """Atualiza uma transação existente no arquivo CSV da carteira."""
-    if not os.path.exists(CARTEIRA_FILE):
-        return False
+@st.cache_data(ttl=1800)
+def calcular_metricas_avancadas_dashboard(posicao_atual_df, dados_carteira):
+    """Calcula métricas avançadas para o dashboard, como ROI e DY médio."""
+    if posicao_atual_df.empty: return {}
     
-    df = pd.read_csv(CARTEIRA_FILE)
+    metricas = {}
+    if dados_carteira.get('total_investido', 0) > 0:
+        roi = ((dados_carteira['valor_atual_total'] - dados_carteira['total_investido']) / dados_carteira['total_investido'])
+        metricas['roi_total'] = roi
     
-    if index_transacao not in df[df['email_usuario'] == email_usuario].index:
-        st.error("Erro: Tentativa de editar uma transação inválida.")
-        return False
-
-    df.loc[index_transacao, 'ticker'] = ticker
-    df.loc[index_transacao, 'quantidade'] = quantidade
-    df.loc[index_transacao, 'preco_compra'] = preco_compra
-    df.loc[index_transacao, 'data_compra'] = data_compra.strftime('%Y-%m-%d')
-    df.loc[index_transacao, 'tipo'] = tipo
+    dy_ponderado = 0
+    valor_total_dy = 0
+    setores = set()
     
-    df.to_csv(CARTEIRA_FILE, index=False)
-    return True
+    for _, row in posicao_atual_df.iterrows():
+        try:
+            info = obter_info_empresa(row['ticker'])
+            dy = info.get('dividendYield', 0) or 0
+            setor = info.get('sector', 'Outros')
+            setores.add(setor)
+            if dy > 0:
+                dy_ponderado += dy * row['Valor Atual']
+                valor_total_dy += row['Valor Atual']
+        except: continue
+    
+    if valor_total_dy > 0:
+        metricas['dy_medio'] = (dy_ponderado / valor_total_dy)
+    
+    metricas['num_setores'] = len(setores)
+    return metricas
 
-def remover_ativo_carteira(email_usuario, index_transacao):
-    """Remove uma transação do arquivo CSV da carteira."""
-    if not os.path.exists(CARTEIRA_FILE):
-        return False
-        
-    df = pd.read_csv(CARTEIRA_FILE)
+@st.cache_data(ttl=3600)
+def criar_treemap_carteira(posicao_atual_df, color_metric='Valor Atual', color_scale='RdYlGn'):
+    """Cria um gráfico Treemap da carteira, agrupado por setores, com mais opções de visualização."""
+    if posicao_atual_df.empty:
+        return None
 
-    if index_transacao not in df[df['email_usuario'] == email_usuario].index:
-        st.error("Erro: Tentativa de remover uma transação inválida.")
-        return False
+    dados_treemap = []
+    for _, row in posicao_atual_df.iterrows():
+        try:
+            info = obter_info_empresa(row['ticker'])
+            setor = info.get('sector', 'Outros')
+            
+            # Adiciona mais métricas para o hover e coloração
+            dados_treemap.append({
+                'ticker': row['ticker'].replace('.SA', ''),
+                'setor': setor,
+                'valor': row['Valor Atual'],
+                'dy': (info.get('dividendYield') or 0) * 100,
+                'pl': info.get('trailingPE'),
+                'pvp': info.get('priceToBook'),
+                'roe': (info.get('returnOnEquity') or 0) * 100,
+                'lucro_prejuizo': row.get('Lucro/Prejuízo', 0)
+            })
+        except Exception as e:
+            logger.warning(f"Não foi possível obter dados para o treemap do ticker {row['ticker']}: {e}")
+            dados_treemap.append({
+                'ticker': row['ticker'].replace('.SA', ''),
+                'setor': 'Outros',
+                'valor': row['Valor Atual'],
+                'dy': 0, 'pl': None, 'pvp': None, 'roe': 0,
+                'lucro_prejuizo': row.get('Lucro/Prejuízo', 0)
+            })
 
-    df.drop(index_transacao, inplace=True)
-    df.to_csv(CARTEIRA_FILE, index=False)
-    return True
+    if not dados_treemap:
+        return None
+
+    df_treemap = pd.DataFrame(dados_treemap)
+
+    # Mapeia o nome da métrica para a coluna correspondente
+    metric_map = {
+        'Valor Atual': 'valor',
+        'Dividend Yield (%)': 'dy',
+        'P/L': 'pl',
+        'P/VP': 'pvp',
+        'ROE (%)': 'roe',
+        'Lucro/Prejuízo': 'lucro_prejuizo'
+    }
+    color_column = metric_map.get(color_metric, 'valor')
+
+    # Lida com valores nulos ou infinitos na coluna de cor
+    df_treemap[color_column] = pd.to_numeric(df_treemap[color_column], errors='coerce').fillna(0)
+
+    # Cria colunas de exibição para o tooltip para evitar 'NaN'
+    df_treemap['pl_display'] = df_treemap['pl'].apply(lambda x: f'{x:.2f}' if pd.notna(x) else 'N/A')
+    df_treemap['pvp_display'] = df_treemap['pvp'].apply(lambda x: f'{x:.2f}' if pd.notna(x) else 'N/A')
+
+    fig = px.treemap(
+        df_treemap,
+        path=[px.Constant("Carteira"), 'setor', 'ticker'],
+        values='valor',
+        color=color_column,
+        color_continuous_scale=color_scale,
+        title=f"🌳 Distribuição da Carteira por Setor e Ativo (Cor por: {color_metric})",
+        custom_data=['ticker', 'setor', 'valor', 'dy', 'pl_display', 'pvp_display', 'roe', 'lucro_prejuizo']
+    )
+
+    # Tooltip mais informativo
+    fig.update_traces(
+        hovertemplate="<b>%{customdata[0]} (%{customdata[1]})</b><br><br>" +
+                      "<b>Posição:</b> %{customdata[2]:,.2f} BRL<br>" +
+                      "<b>DY:</b> %{customdata[3]:.2f}%<br>" +
+                      "<b>P/L:</b> %{customdata[4]}<br>" +
+                      "<b>P/VP:</b> %{customdata[5]}<br>" +
+                      "<b>ROE:</b> %{customdata[6]:.2f}%<br>" +
+                      "<b>Lucro/Prejuízo:</b> %{customdata[7]:,.2f} BRL<extra></extra>"
+    )
+
+    fig.update_layout(
+        height=600,
+        title_font_size=20,
+        font=dict(family="Arial, sans-serif", size=12, color="RebeccaPurple"),
+        coloraxis_colorbar=dict(
+            title=color_metric
+        )
+    )
+    return fig
+
+@st.cache_data(ttl=3600)
+def criar_grafico_risco_retorno(posicao_atual_df):
+    """Cria um gráfico de bolhas de Risco (Volatilidade) vs. Retorno."""
+    if posicao_atual_df.empty: return None
+    
+    dados_grafico = []
+    for _, row in posicao_atual_df.iterrows():
+        try:
+            hist = yf.Ticker(row['ticker']).history(period="1y")
+            if hist.empty or len(hist) < 50: continue
+            retornos = hist['Close'].pct_change().dropna()
+            retorno_anual = (retornos.mean() * 252) * 100
+            volatilidade = (retornos.std() * np.sqrt(252)) * 100
+            dados_grafico.append({
+                'ticker': row['ticker'].replace('.SA', ''), 'retorno': retorno_anual,
+                'volatilidade': volatilidade, 'valor': row['Valor Atual']
+            })
+        except: continue
+    
+    if not dados_grafico: return None
+    
+    df_grafico = pd.DataFrame(dados_grafico)
+    fig = px.scatter(
+        df_grafico, x='volatilidade', y='retorno', size='valor', color='retorno',
+        hover_name='ticker', title="⚖️ Risco (Volatilidade) vs. Retorno dos Ativos (1 Ano)",
+        labels={'volatilidade': 'Volatilidade Anual (%)', 'retorno': 'Retorno Anual (%)'},
+        color_continuous_scale='RdYlGn'
+    )
+    fig.add_hline(y=0, line_dash="dash", line_color="gray")
+    fig.add_vline(x=df_grafico['volatilidade'].mean(), line_dash="dash", line_color="gray", annotation_text="Média Vol.")
+    fig.update_layout(height=500, title_font_size=18, showlegend=False)
+    return fig
+
+def verificar_alertas_inteligentes(posicao_atual_df, alocacao_ideal_df, dados_carteira):
+    """Verifica a carteira em busca de alertas proativos."""
+    alertas = []
+    valor_total = dados_carteira.get('valor_atual_total', 0)
+    if valor_total == 0: return []
+
+    # Alerta de concentração
+    concentracao_max = posicao_atual_df['Valor Atual'].max() / valor_total * 100
+    if concentracao_max > 30:
+        ticker_concentrado = posicao_atual_df.loc[posicao_atual_df['Valor Atual'].idxmax(), 'ticker']
+        alertas.append(f"⚠️ **Atenção:** Alta concentração em **{ticker_concentrado.replace('.SA','')}** ({concentracao_max:.1f}% da carteira).")
+
+    # Alerta de diversificação
+    if len(posicao_atual_df) < 5:
+        alertas.append(f"ℹ️ **Dica:** Sua carteira tem poucos ativos ({len(posicao_atual_df)}). Considere diversificar mais para reduzir riscos.")
+
+    # Alerta de rebalanceamento
+    if not alocacao_ideal_df.empty:
+        desvio_total = 0
+        for _, row in posicao_atual_df.iterrows():
+            ideal_row = alocacao_ideal_df[alocacao_ideal_df['ticker'] == row['ticker']]
+            if not ideal_row.empty:
+                peso_ideal = ideal_row.iloc[0]['percentual_alvo']
+                peso_atual = (row['Valor Atual'] / valor_total) * 100
+                desvio_total += abs(peso_atual - peso_ideal)
+        if desvio_total / 2 > 10: # Se o desvio total for maior que 10%
+            alertas.append("⚖️ **Rebalanceamento:** Sua carteira parece estar desalinhada do seu alvo ideal. Considere rebalancear.")
+    
+    return alertas
+
+@st.cache_data(ttl=3600)
+def obter_noticias_mercado_geral():
+    """Obtém notícias gerais de economia e mercado financeiro."""
+    feeds = {
+        'Economia Brasil': 'https://news.google.com/rss/search?q=economia+brasil&hl=pt-BR&gl=BR&ceid=BR:pt-419',
+        'Bolsa de Valores': 'https://news.google.com/rss/search?q=ibovespa&hl=pt-BR&gl=BR&ceid=BR:pt-419'
+    }
+    noticias = []
+    for categoria, url in feeds.items():
+        try:
+            feed = feedparser.parse(url)
+            for entry in feed.entries[:3]: # 3 notícias por categoria
+                noticias.append({
+                    'categoria': categoria, 'titulo': entry.title, 'link': entry.link,
+                    'fonte': entry.get('source', {}).get('title', 'Google News')
+                })
+        except: continue
+    return noticias
+
+def criar_grafico_sparkline(historico_30d: pd.Series):
+    """Cria um mini gráfico (sparkline) para a tendência de preços."""
+    if historico_30d is None or historico_30d.empty or historico_30d.isna().all():
+        return None
+    
+    import plotly.graph_objects as go
+    
+    # Define a cor da linha com base na tendência
+    cor_linha = '#6c757d' # Cinza padrão para neutro
+    cor_preenchimento = 'rgba(108, 117, 125, 0.2)' # Cinza com opacidade
+    
+    if len(historico_30d.dropna()) > 1:
+        primeiro_valor = historico_30d.dropna().iloc[0]
+        ultimo_valor = historico_30d.dropna().iloc[-1]
+        if ultimo_valor > primeiro_valor:
+            cor_linha = '#28a745' # Verde para alta
+            cor_preenchimento = 'rgba(40, 167, 69, 0.2)' # Verde com opacidade
+        elif ultimo_valor < primeiro_valor:
+            cor_linha = '#dc3545' # Vermelho para baixa
+            cor_preenchimento = 'rgba(220, 53, 69, 0.2)' # Vermelho com opacidade
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=historico_30d.index,
+            y=historico_30d,
+            mode='lines',
+            line=dict(color=cor_linha, width=2),
+            fill='tozeroy',
+            fillcolor=cor_preenchimento
+        )
+    )
+    fig.update_layout(
+        height=60, margin=dict(l=0, r=0, t=2, b=2),
+        xaxis=dict(visible=False), yaxis=dict(visible=False),
+        showlegend=False, plot_bgcolor='rgba(0,0,0,0)', paper_bgcolor='rgba(0,0,0,0)'
+    )
+    return fig
 
 @st.cache_data(ttl=86400)
 def obter_info_empresa(ticker):
@@ -1040,7 +1645,13 @@ def gerar_grafico_evolucao_patrimonio(email_usuario, indices_selecionados=None):
     """Gera um gráfico de linha mostrando a evolução do patrimônio da carteira.
     Retorna o objeto Plotly Figure ou None em caso de erro/dados vazios.
     """
-    transacoes_df = carregar_carteira_usuario(email_usuario)
+    # Para gráfico de evolução, usa a primeira carteira do usuário
+    user_id = st.session_state.usuario_logado['id']
+    carteiras = db_manager.get_user_carteiras(user_id)
+    if not carteiras:
+        return None
+    carteira_id = carteiras[0]['id']
+    transacoes_df = carregar_carteira_usuario(carteira_id)
     if transacoes_df.empty:
         return None
 
@@ -1053,7 +1664,7 @@ def gerar_grafico_evolucao_patrimonio(email_usuario, indices_selecionados=None):
     
     if 'tipo' not in transacoes_df.columns:
         transacoes_df['tipo'] = 'Compra'
-    transacoes_df['tipo'].fillna('Compra', inplace=True)
+    transacoes_df['tipo'] = transacoes_df['tipo'].fillna('Compra')
 
     start_date = transacoes_df['data_compra'].min()
     end_date = pd.to_datetime('today').normalize()
@@ -1160,7 +1771,7 @@ def gerar_grafico_evolucao_patrimonio(email_usuario, indices_selecionados=None):
                     ticker = INDICES_TICKERS.get(indice)
                     if not ticker: continue
                     
-                    dados_completo = yf.download(ticker, start=start_date, end=end_date, progress=False)
+                    dados_completo = yf.download(ticker, start=start_date, end=end_date, progress=False, auto_adjust=True)
                     
                     if dados_completo.empty:
                         st.warning(f"Não foi possível carregar dados históricos para o índice {indice} ({ticker}). Verifique o período selecionado ou a disponibilidade do ticker.")
@@ -1280,11 +1891,13 @@ def obter_dividendos_yahoo_query(ticker: str):
 
 def obter_splits_conhecidos(ticker: str):
     """Dados de splits conhecidos para ações específicas."""
-    splits_conhecidos = {
-        'ALZR11.SA': {
-            '2023-12-01': 10.0  # Desdobramento 1:10
-        }
-    }
+    import json
+    
+    try:
+        with open('splits_conhecidos.json', 'r') as f:
+            splits_conhecidos = json.load(f)
+    except FileNotFoundError:
+        return pd.Series(dtype=float)
     
     if ticker in splits_conhecidos:
         data_dict = splits_conhecidos[ticker]
@@ -1294,40 +1907,15 @@ def obter_splits_conhecidos(ticker: str):
     
     return pd.Series(dtype=float)
 
-def ajustar_preco_medio_splits(ticker, preco_medio, data_compra):
-    """Ajusta o preço médio considerando splits conhecidos."""
-    splits = obter_splits_conhecidos(ticker)
-    if splits.empty:
-        return preco_medio
-    
-    preco_ajustado = preco_medio
-    data_compra_dt = pd.to_datetime(data_compra)
-    
-    for split_date, split_ratio in splits.items():
-        # Se a compra foi antes do split, ajusta o preço
-        if data_compra_dt < split_date:
-            preco_ajustado = preco_ajustado / split_ratio
-    
-    return preco_ajustado
-
 def obter_dividendos_historicos_conhecidos(ticker: str):
     """Dados históricos conhecidos para ações específicas."""
-    dados_conhecidos = {
-        'MRFG3.SA': {
-            '2024-12-12': 2.83373100,
-            '2022-12-19': 0.90951800,
-            '2022-08-19': 0.75757600,
-            '2022-04-13': 0.58014900,
-            '2021-12-21': 1.25021733,
-            '2021-09-10': 1.40060000,
-            '2021-04-09': 0.20389000,
-            '2011-05-02': 0.01400000,
-            '2010-12-30': 0.09960000,
-            '2010-04-30': 0.04390000,
-            '2009-12-29': 0.48990000,
-            '2007-12-19': 0.18440000
-        }
-    }
+    import json
+    
+    try:
+        with open('dividendos_conhecidos.json', 'r') as f:
+            dados_conhecidos = json.load(f)
+    except FileNotFoundError:
+        return pd.Series(dtype=float)
     
     if ticker in dados_conhecidos:
         data_dict = dados_conhecidos[ticker]
@@ -1337,32 +1925,51 @@ def obter_dividendos_historicos_conhecidos(ticker: str):
     
     return pd.Series(dtype=float)
 
-@st.cache_data(ttl=86400) # Cache de 1 dia para dividendos
+@st.cache_data(ttl=CACHE_CONFIG.get('dividendos', 3600))
 def obter_dividendos_historicos_cached(ticker: str):
     """Obtém o histórico de dividendos para um único ticker usando múltiplas fontes."""
+    def normalize_timezone(series):
+        if hasattr(series, 'index') and hasattr(series.index, 'tz') and series.index.tz is not None:
+            return series.tz_localize(None)
+        return series
+    
+    def validar_ticker(ticker):
+        return bool(ticker and isinstance(ticker, str) and len(ticker) > 0)
+    
+    if not validar_ticker(ticker):
+        return pd.Series(dtype=float)
+    
     # Tentativa 1: dados conhecidos
     dividends = obter_dividendos_historicos_conhecidos(ticker)
     if not dividends.empty:
-        return dividends
+        return normalize_timezone(dividends)
     
     # Tentativa 2: investpy
-    dividends = obter_dividendos_investpy(ticker)
-    if not dividends.empty:
-        return dividends
+    try:
+        dividends = obter_dividendos_investpy(ticker)
+        if not dividends.empty:
+            return normalize_timezone(dividends)
+    except Exception as e:
+        logger.warning(f"Erro investpy para {ticker}: {e}")
     
     # Tentativa 3: yahooquery
-    dividends = obter_dividendos_yahoo_query(ticker)
-    if not dividends.empty:
-        return dividends
+    try:
+        dividends = obter_dividendos_yahoo_query(ticker)
+        if not dividends.empty:
+            return normalize_timezone(dividends)
+    except Exception as e:
+        logger.warning(f"Erro yahooquery para {ticker}: {e}")
     
     # Tentativa 4: yfinance tradicional
     try:
         dividends_hist = yf.Ticker(ticker).dividends
-        if dividends_hist.index.tz is not None:
-            dividends_hist.index = dividends_hist.index.tz_localize(None)
-        return dividends_hist
-    except Exception:
-        return pd.Series(dtype=float) # Retorna uma série vazia em caso de erro
+        return normalize_timezone(dividends_hist)
+    except (ConnectionError, TimeoutError) as e:
+        logger.warning(f"Erro de conexão yfinance para {ticker}: {e}")
+    except Exception as e:
+        logger.error(f"Erro inesperado yfinance para {ticker}: {e}")
+    
+    return pd.Series(dtype=float)
 
 def _consolidar_posicao_atual(carteira_df):
     """Consolida as transações para obter a posição atual e o preço médio."""
@@ -1371,12 +1978,8 @@ def _consolidar_posicao_atual(carteira_df):
 
     # Agrupar compras para calcular preço médio
     if not compras_df.empty:
-        # Ajusta preços para splits conhecidos
-        compras_df['preco_ajustado'] = compras_df.apply(
-            lambda row: ajustar_preco_medio_splits(row['ticker'], row['preco_compra'], row['data_compra']), 
-            axis=1
-        )
-        compras_df['Custo Total Individual'] = compras_df['quantidade'] * compras_df['preco_ajustado']
+        # O custo total de uma compra não muda com o split. O ajuste de preço médio será feito depois, considerando as bonificações.
+        compras_df['Custo Total Individual'] = compras_df['quantidade'] * compras_df['preco_compra']
         compras_agrupadas = compras_df.groupby('ticker').agg(
             qtd_comprada=('quantidade', 'sum'),
             custo_total_compras=('Custo Total Individual', 'sum')
@@ -1394,14 +1997,19 @@ def _consolidar_posicao_atual(carteira_df):
         vendas_agrupadas = pd.DataFrame(columns=['ticker', 'qtd_vendida'])
 
     # Merge para obter posição atual
-    carteira_consolidada = pd.merge(compras_agrupadas, vendas_agrupadas, on='ticker', how='outer').fillna(0)
-    carteira_consolidada['quantidade_atual'] = carteira_consolidada['qtd_comprada'] - carteira_consolidada['qtd_vendida']
+    carteira_consolidada = pd.merge(compras_agrupadas, vendas_agrupadas, on='ticker', how='outer').fillna(0).infer_objects(copy=False)
     
-    # Bonificações desabilitadas temporariamente para melhorar performance
-    for index, row in carteira_consolidada.iterrows():
-        carteira_consolidada.loc[index, 'bonificacoes_recebidas'] = 0
+    # Bonificações calculadas de forma otimizada
+    carteira_consolidada['bonificacoes_recebidas'] = carteira_consolidada['ticker'].apply(
+        lambda ticker: _calcular_bonificacoes_por_ticker(carteira_df, ticker)
+    )
     
-    posicao_atual_df = carteira_consolidada[carteira_consolidada['quantidade_atual'] > 0.00001].copy()
+    # A quantidade atual deve incluir as bonificações (que têm custo zero)
+    # A quantidade comprada e vendida refere-se apenas às transações do usuário
+    carteira_consolidada['quantidade_atual'] = (carteira_consolidada['qtd_comprada'] + carteira_consolidada['bonificacoes_recebidas']) - carteira_consolidada['qtd_vendida']
+    
+    # Filtra apenas os ativos que o usuário ainda possui
+    posicao_atual_df = carteira_consolidada[carteira_consolidada['quantidade_atual'] > 0.0001].copy()
     
     return posicao_atual_df, compras_agrupadas
 
@@ -1430,81 +2038,95 @@ def _calcular_lucro_prejuizo_realizado(carteira_df, compras_agrupadas):
     
     return lucros, prejuizos
 
-# --- Arquivo de Dividendos ---
-DIVIDENDOS_FILE = "dividendos_recebidos.csv"
-
-def salvar_dividendo_recebido(email_usuario, ticker, data_dividendo, valor_dividendo):
-    """Salva um dividendo recebido no arquivo."""
-    if not os.path.exists(DIVIDENDOS_FILE):
-        df = pd.DataFrame(columns=['email_usuario', 'ticker', 'data_dividendo', 'valor_dividendo'])
-        df.to_csv(DIVIDENDOS_FILE, index=False)
-    else:
-        df = pd.read_csv(DIVIDENDOS_FILE)
+def _calcular_dividendos_por_ticker(carteira_df):
+    """Calcula o total de dividendos recebidos para cada ativo na carteira (últimos 2 anos)."""
+    dividendos_por_ticker = {}
+    all_tickers = carteira_df['ticker'].unique().tolist()
     
-    # Verifica se já existe este dividendo para evitar duplicatas
-    filtro = (df['email_usuario'] == email_usuario) & (df['ticker'] == ticker) & (df['data_dividendo'] == data_dividendo.strftime('%Y-%m-%d'))
-    if not filtro.any():
-        novo_dividendo = pd.DataFrame([{
-            'email_usuario': email_usuario, 
-            'ticker': ticker, 
-            'data_dividendo': data_dividendo.strftime('%Y-%m-%d'), 
-            'valor_dividendo': valor_dividendo
-        }])
-        df = pd.concat([df, novo_dividendo], ignore_index=True)
-        df.to_csv(DIVIDENDOS_FILE, index=False)
+    # Limita cálculo aos últimos 2 anos
+    data_limite = pd.to_datetime('today') - pd.DateOffset(years=2)
 
-def carregar_dividendos_recebidos(email_usuario):
-    """Carrega todos os dividendos já recebidos pelo usuário."""
-    if not os.path.exists(DIVIDENDOS_FILE):
-        return 0.0
-    df = pd.read_csv(DIVIDENDOS_FILE)
-    user_dividends = df[df['email_usuario'] == email_usuario]
-    return user_dividends['valor_dividendo'].sum()
+    for ticker in all_tickers:
+        total_dividendos_ticker = 0.0
+        dividends_hist = obter_dividendos_historicos_cached(ticker)
+        if dividends_hist.empty:
+            dividendos_por_ticker[ticker] = 0.0
+            continue
+
+        transacoes_ticker = carteira_df[carteira_df['ticker'] == ticker].sort_values('data_compra')
+
+        for div_date, div_amount in dividends_hist.items():
+            div_date_naive = pd.to_datetime(div_date).tz_localize(None)
+            
+            # Só considera dividendos dos últimos 2 anos
+            if div_date_naive < data_limite:
+                continue
+                
+            posicao_acumulada = 0
+            for _, transacao in transacoes_ticker.iterrows():
+                transacao_data = pd.to_datetime(transacao['data_compra'])
+                if transacao['tipo'] == 'Compra' and transacao_data <= div_date_naive:
+                    posicao_acumulada += transacao['quantidade']
+                elif transacao['tipo'] == 'Venda' and transacao_data < div_date_naive:
+                    posicao_acumulada -= transacao['quantidade']
+            
+            if posicao_acumulada > 0 and div_amount > 0.0001:
+                total_dividendos_ticker += posicao_acumulada * div_amount
+        
+        dividendos_por_ticker[ticker] = total_dividendos_ticker
+    
+    return dividendos_por_ticker
 
 def _calcular_bonificacoes_por_ticker(carteira_df, ticker):
-    """Calcula bonificações para um ticker específico."""
+    """Calcula bonificações (splits) para um ticker específico."""
+    def normalize_timezone(series):
+        if hasattr(series, 'index') and hasattr(series.index, 'tz') and series.index.tz is not None:
+            return series.tz_localize(None)
+        return series
+    
+    def validar_ticker(ticker):
+        return bool(ticker and isinstance(ticker, str) and len(ticker) > 0)
+    
+    if not validar_ticker(ticker):
+        return 0
+    
     total_acoes_bonificadas = 0
     
     # Primeiro tenta dados conhecidos
     splits = obter_splits_conhecidos(ticker)
     
-    if ticker == 'ALZR11.SA':
-        st.write(f"Splits conhecidos para {ticker}: {len(splits)}")
-        if not splits.empty:
-            st.write(splits)
-    
     if splits.empty:
         try:
             ticker_obj = yf.Ticker(ticker)
             splits = ticker_obj.splits
-            if ticker == 'ALZR11.SA':
-                st.write(f"Splits yfinance para {ticker}: {len(splits)}")
-        except:
-            splits = pd.Series(dtype=float)
-        
-        if not splits.empty:
-            if splits.index.tz is not None:
-                splits.index = splits.index.tz_localize(None)
-            
-            transacoes_ticker = carteira_df[carteira_df['ticker'] == ticker].sort_values('data_compra')
-            
-            for split_date, split_ratio in splits.items():
-                split_date_naive = pd.to_datetime(split_date).tz_localize(None)
-                
-                posicao_acumulada = 0
-                
-                for _, transacao in transacoes_ticker.iterrows():
-                    transacao_data = pd.to_datetime(transacao['data_compra'])
-                    if transacao['tipo'] == 'Compra' and transacao_data <= split_date_naive:
-                        posicao_acumulada += transacao['quantidade']
-                    elif transacao['tipo'] == 'Venda' and transacao_data < split_date_naive:
-                        posicao_acumulada -= transacao['quantidade']
-                
-                if posicao_acumulada > 0 and split_ratio > 1:
-                    acoes_bonificadas = round(posicao_acumulada * (split_ratio - 1))
-                    total_acoes_bonificadas += acoes_bonificadas
+        except (ConnectionError, TimeoutError) as e:
+            logger.warning(f"Erro de conexão ao buscar splits para {ticker}: {e}")
+            return 0
+        except Exception as e:
+            logger.error(f"Erro inesperado ao buscar splits para {ticker}: {e}")
+            return 0
     
-    return int(total_acoes_bonificadas)
+    if not splits.empty:
+        splits = normalize_timezone(splits)
+        transacoes_ticker = carteira_df[carteira_df['ticker'] == ticker].sort_values('data_compra')
+        
+        for split_date, split_ratio in splits.items():
+            split_date_naive = pd.to_datetime(split_date)
+            posicao_acumulada = 0
+            
+            for _, transacao in transacoes_ticker.iterrows():
+                transacao_data = pd.to_datetime(transacao['data_compra'])
+                
+                if transacao['tipo'] == 'Compra' and transacao_data < split_date_naive:
+                    posicao_acumulada += transacao['quantidade']
+                elif transacao['tipo'] == 'Venda' and transacao_data < split_date_naive:
+                    posicao_acumulada -= transacao['quantidade']
+            
+            if posicao_acumulada > 0:
+                acoes_bonificadas = posicao_acumulada * (split_ratio - 1)
+                total_acoes_bonificadas += acoes_bonificadas
+    
+    return total_acoes_bonificadas
 
 def _calcular_bonificacoes_recebidas(carteira_df, email_usuario):
     """Calcula bonificações (splits) recebidas."""
@@ -1512,77 +2134,10 @@ def _calcular_bonificacoes_recebidas(carteira_df, email_usuario):
     all_tickers = carteira_df['ticker'].unique().tolist()
     
     for ticker in all_tickers:
-        try:
-            ticker_obj = yf.Ticker(ticker)
-            splits = ticker_obj.splits
-            
-            if not splits.empty:
-                if splits.index.tz is not None:
-                    splits.index = splits.index.tz_localize(None)
-                
-                transacoes_ticker = carteira_df[carteira_df['ticker'] == ticker].sort_values('data_compra')
-                
-                for split_date, split_ratio in splits.items():
-                    split_date_naive = pd.to_datetime(split_date).tz_localize(None)
-                    
-                    posicao_acumulada = 0
-                    
-                    for _, transacao in transacoes_ticker.iterrows():
-                        transacao_data = pd.to_datetime(transacao['data_compra'])
-                        if transacao['tipo'] == 'Compra' and transacao_data <= split_date_naive:
-                            posicao_acumulada += transacao['quantidade']
-                        elif transacao['tipo'] == 'Venda' and transacao_data < split_date_naive:
-                            posicao_acumulada -= transacao['quantidade']
-                    
-                    if posicao_acumulada > 0 and split_ratio > 1:
-                        acoes_bonificadas = round(posicao_acumulada * (split_ratio - 1))
-                        total_acoes_bonificadas += acoes_bonificadas
-        except:
-            continue
+        bonificacoes = _calcular_bonificacoes_por_ticker(carteira_df, ticker)
+        total_acoes_bonificadas += bonificacoes
     
     return int(total_acoes_bonificadas)
-
-def _calcular_dividendos_recebidos(carteira_df, email_usuario):
-    """Calcula dividendos recebidos de TODOS os ativos que já passaram pela carteira."""
-    total_dividendos = 0.0
-    
-    # Pega TODOS os tickers que já passaram pela carteira (incluindo vendidos)
-    all_tickers = carteira_df['ticker'].unique().tolist()
-    
-    for ticker in all_tickers:
-        dividends_hist = obter_dividendos_historicos_cached(ticker)
-        if dividends_hist.empty:
-            continue
-
-        # Ordena transações por data
-        transacoes_ticker = carteira_df[carteira_df['ticker'] == ticker].sort_values('data_compra')
-        
-
-        
-        # Para cada data de dividendo, calcula se você tinha ações
-        for div_date, div_amount in dividends_hist.items():
-            div_date_naive = pd.to_datetime(div_date).tz_localize(None)
-            
-            # Calcula posição acumulada até a data do dividendo
-            posicao_acumulada = 0
-            
-            for _, transacao in transacoes_ticker.iterrows():
-                transacao_data = pd.to_datetime(transacao['data_compra'])
-                # Para ter direito ao dividendo, precisa ter comprado ANTES da data ex-dividend
-                # e se vendeu, deve ter vendido DEPOIS da data ex-dividend
-                if transacao['tipo'] == 'Compra' and transacao_data <= div_date_naive:
-                    posicao_acumulada += transacao['quantidade']
-                elif transacao['tipo'] == 'Venda' and transacao_data < div_date_naive:
-                    posicao_acumulada -= transacao['quantidade']
-            
-            # Se tinha posição positiva na data do dividendo E o dividendo > 0, recebeu
-            if posicao_acumulada > 0 and div_amount > 0.0001:
-                dividendo_recebido = posicao_acumulada * div_amount
-                total_dividendos += dividendo_recebido
-                
-
-    
-    return total_dividendos
 
 # --- Funções de Alertas ---
 ALERTAS_FILE = "alertas.csv"
@@ -1620,12 +2175,37 @@ def salvar_alerta(email_usuario, ticker, preco_alvo):
     df.to_csv(ALERTAS_FILE, index=False)
     st.rerun()
 
-def calcular_dados_carteira(email_usuario):
+def salvar_alocacao_ideal(email_usuario, ticker, percentual):
+    """Salva alocação ideal para um ticker individual"""
+    arquivo = "alocacao_ideal.csv"
+    
+    # Carregar dados existentes
+    if os.path.exists(arquivo):
+        df = pd.read_csv(arquivo)
+    else:
+        df = pd.DataFrame(columns=['email_usuario', 'ticker', 'percentual_alvo'])
+    
+    # Atualizar ou adicionar
+    filtro = (df['email_usuario'] == email_usuario) & (df['ticker'] == ticker)
+    if filtro.any():
+        df.loc[filtro, 'percentual_alvo'] = percentual
+    else:
+        novo_registro = pd.DataFrame([{
+            'email_usuario': email_usuario,
+            'ticker': ticker,
+            'percentual_alvo': percentual
+        }])
+        df = pd.concat([df, novo_registro], ignore_index=True)
+    
+    # Salvar
+    df.to_csv(arquivo, index=False)
+
+def calcular_dados_carteira(carteira_id):
     """
     Calcula todas as métricas da carteira, orquestrando funções auxiliares para
     maior clareza e utilizando cache granular para otimização.
     """
-    carteira_df = carregar_carteira_usuario(email_usuario)
+    carteira_df = carregar_carteira_usuario(carteira_id)
     if carteira_df.empty:
         return {"erro": "Carteira vazia"}
 
@@ -1637,13 +2217,14 @@ def calcular_dados_carteira(email_usuario):
             return {"erro": "Nenhuma transação encontrada até a data de hoje."}
         if 'tipo' not in carteira_df.columns:
             carteira_df['tipo'] = 'Compra'
-        carteira_df['tipo'].fillna('Compra', inplace=True)
+        carteira_df['tipo'] = carteira_df['tipo'].fillna('Compra')
 
         # --- 2. Cálculos Principais ---
         posicao_atual_df, compras_agrupadas = _consolidar_posicao_atual(carteira_df)
         lucros_realizados, prejuizos_realizados = _calcular_lucro_prejuizo_realizado(carteira_df, compras_agrupadas)
-        total_dividendos = _calcular_dividendos_recebidos(carteira_df, email_usuario)
-        total_bonificacoes = 0  # Desabilitado temporariamente para melhorar performance
+        dividendos_por_ticker = _calcular_dividendos_por_ticker(carteira_df)
+        total_dividendos = sum(dividendos_por_ticker.values())
+        total_bonificacoes = posicao_atual_df['bonificacoes_recebidas'].sum() if 'bonificacoes_recebidas' in posicao_atual_df.columns else 0
 
         # --- 3. Cálculos de Mercado (Cotação Atual) ---
         if not posicao_atual_df.empty:
@@ -1658,11 +2239,21 @@ def calcular_dados_carteira(email_usuario):
             if not ativos_sem_preco.empty:
                 st.warning(f"Não foi possível obter a cotação atual para: {', '.join(ativos_sem_preco['ticker'].tolist())}. Estes ativos não serão considerados nos totais de mercado.")
 
-            # Calcula valores baseados no preço atual
-            posicao_atual_df['Custo Total Posição'] = posicao_atual_df['quantidade_atual'] * posicao_atual_df['preco_medio_ponderado']
+            # Calcula Custo Total Posição (Custo das ações compradas que ainda estão em carteira)
+            posicao_atual_df['Custo Total Posição'] = (posicao_atual_df['qtd_comprada'] - posicao_atual_df['qtd_vendida']) * posicao_atual_df['preco_medio_ponderado']
+
+            # Recalcula o Preço Médio Ponderado para refletir as bonificações (que têm custo zero)
+            posicao_atual_df['preco_medio_ponderado'] = posicao_atual_df['Custo Total Posição'] / posicao_atual_df['quantidade_atual'].replace(0, 1)
+
             posicao_atual_df['Valor Atual'] = posicao_atual_df['quantidade_atual'] * posicao_atual_df['Preço Atual']
             posicao_atual_df['Lucro/Prejuízo Não Realizado'] = posicao_atual_df['Valor Atual'] - posicao_atual_df['Custo Total Posição']
             posicao_atual_df['Variação (%)'] = (posicao_atual_df['Lucro/Prejuízo Não Realizado'] / posicao_atual_df['Custo Total Posição'].replace(0, 1)) * 100
+            
+            # Calcula o preço médio líquido descontando dividendos
+            posicao_atual_df['dividendos_recebidos'] = posicao_atual_df['ticker'].map(dividendos_por_ticker).fillna(0)
+            # Limita dividendos por ação para evitar valores absurdos
+            posicao_atual_df['dividendos_por_acao'] = (posicao_atual_df['dividendos_recebidos'] / posicao_atual_df['quantidade_atual'].replace(0, 1)).clip(upper=posicao_atual_df['preco_medio_ponderado'] * 0.5)
+            posicao_atual_df['preco_medio_liquido'] = posicao_atual_df['preco_medio_ponderado'] - posicao_atual_df['dividendos_por_acao']
             
             total_investido = posicao_atual_df['Custo Total Posição'].sum()
             valor_atual_total = posicao_atual_df['Valor Atual'].sum()
@@ -1672,6 +2263,7 @@ def calcular_dados_carteira(email_usuario):
 
         # --- 4. Retorno dos Dados ---
         return {
+            "carteira_df": carteira_df,
             "posicao_atual_df": posicao_atual_df,
             "total_investido": total_investido,
             "valor_atual_total": valor_atual_total,
@@ -1687,16 +2279,63 @@ def calcular_dados_carteira(email_usuario):
         return {"erro": "Dados indisponíveis no momento, tente novamente mais tarde."}
 
 def pagina_carteira():
-    """Renderiza a página da carteira do usuário."""
+    """Renderiza a página da carteira do usuário com suporte a múltiplas carteiras."""
     st.header("💼 Minha Carteira de Ativos")
     email_usuario = st.session_state.usuario_logado['email']
+    user_id = st.session_state.usuario_logado['id']
+
+    # --- GERENCIAMENTO DE CARTEIRAS ---
+    carteiras = db_manager.get_user_carteiras(user_id)
+    if not carteiras:
+        st.info("Criando sua primeira carteira...")
+        db_manager.create_carteira(user_id, "Carteira Principal")
+        st.rerun()
+
+    lista_carteiras = {c['nome']: c['id'] for c in carteiras}
+    
+    if 'carteira_selecionada_id' not in st.session_state or st.session_state.carteira_selecionada_id not in lista_carteiras.values():
+        st.session_state.carteira_selecionada_id = next(iter(lista_carteiras.values()))
+
+    nome_carteira_selecionada = st.selectbox(
+        "Selecione a Carteira:",
+        options=lista_carteiras.keys(),
+        index=list(lista_carteiras.values()).index(st.session_state.carteira_selecionada_id)
+    )
+    st.session_state.carteira_selecionada_id = lista_carteiras[nome_carteira_selecionada]
+    carteira_id_atual = st.session_state.carteira_selecionada_id
+
+    with st.expander("➕ Criar ou Gerenciar Carteiras"):
+        col1, col2 = st.columns(2)
+        with col1:
+            with st.form("form_nova_carteira"):
+                st.markdown("**Criar Nova Carteira**")
+                novo_nome = st.text_input("Nome da carteira")
+                if st.form_submit_button("Criar"):
+                    if novo_nome and novo_nome not in lista_carteiras:
+                        db_manager.create_carteira(user_id, novo_nome)
+                        st.success(f"Carteira '{novo_nome}' criada!")
+                        st.rerun()
+                    else:
+                        st.error("Nome inválido ou já existente.")
+        with col2:
+            st.markdown(f"**Gerenciar '{nome_carteira_selecionada}'**")
+            if len(lista_carteiras) > 1:
+                if st.button("🗑️ Excluir Carteira Selecionada", use_container_width=True, type="secondary"):
+                    db_manager.delete_carteira(carteira_id_atual)
+                    st.warning(f"Carteira '{nome_carteira_selecionada}' excluída.")
+                    del st.session_state.carteira_selecionada_id
+                    st.rerun()
+            else:
+                st.info("Você não pode excluir sua única carteira.")
+
+    st.markdown("---")
 
     if 'editing_transaction_id' in st.session_state and st.session_state.editing_transaction_id is not None:
         transaction_id = st.session_state.editing_transaction_id
         try:
-            full_carteira_df = pd.read_csv(CARTEIRA_FILE, keep_default_na=False)
-            transaction_data = full_carteira_df.loc[transaction_id]
-        except (FileNotFoundError, KeyError):
+            carteira_df = carregar_carteira_usuario(carteira_id_atual)
+            transaction_data = carteira_df[carteira_df['id'] == transaction_id].iloc[0]
+        except (IndexError, KeyError):
             st.error("Não foi possível encontrar a transação para editar.")
             del st.session_state.editing_transaction_id
             st.rerun()
@@ -1734,7 +2373,7 @@ def pagina_carteira():
                 if '.' not in ticker_final and any(char.isdigit() for char in ticker_final):
                     ticker_final = f"{ticker_final}.SA"
                 
-                sucesso = atualizar_ativo_carteira(email_usuario, transaction_id, ticker_final, edit_quantidade, edit_preco, edit_data, edit_tipo)
+                sucesso = atualizar_ativo_carteira(transaction_id, ticker_final, edit_quantidade, edit_preco, edit_data, edit_tipo)
                 if sucesso:
                     st.toast("Transação atualizada com sucesso!", icon="✅")
                     del st.session_state.editing_transaction_id
@@ -1747,6 +2386,8 @@ def pagina_carteira():
                 st.rerun()
         return
 
+    # Adapta a chamada da função para passar o ID da carteira selecionada
+    
     # Importação via Excel
     with st.expander("📊 Importar Carteira via Excel", expanded=False):
         st.info("Faça upload de uma planilha Excel (.xlsx) com as colunas: **Ticker**, **Tipo**, **Quantidade**, **Preço**, **Data**")
@@ -1822,24 +2463,59 @@ def pagina_carteira():
     
     # Botão para limpar carteira (apenas para testes)
     with st.expander("⚠️ Limpar Dados da Carteira ", expanded=False):
-        st.warning("Esta ação irá remover TODAS as transações da sua carteira. Use apenas para testes!")
-        if st.button("🗑️ Limpar Toda a Carteira", type="secondary"):
-            # Limpar transações da carteira
-            if os.path.exists(CARTEIRA_FILE):
-                df = pd.read_csv(CARTEIRA_FILE)
-                df_limpo = df[df['email_usuario'] != email_usuario]
-                df_limpo.to_csv(CARTEIRA_FILE, index=False)
-            
-            # Limpar alocação ideal
-            if os.path.exists(ALOCACAO_FILE):
-                df_alocacao = pd.read_csv(ALOCACAO_FILE)
-                df_alocacao_limpo = df_alocacao[df_alocacao['email_usuario'] != email_usuario]
-                df_alocacao_limpo.to_csv(ALOCACAO_FILE, index=False)
-            
-            st.success("Carteira e alocação ideal limpas com sucesso!")
-            st.rerun()
-        else:
-            st.info("Nenhum dado para limpar.")
+        st.warning("Esta ação irá remover TODAS as transações, o histórico de aportes, a alocação ideal e os alertas de preço. Use com cuidado!")
+        if st.button("🗑️ Limpar Todos os Dados da Carteira", type="secondary"):
+            try:
+                user_id = st.session_state.usuario_logado['id']
+                email_usuario = st.session_state.usuario_logado['email']
+                carteiras = db_manager.get_user_carteiras(user_id)
+                
+                if carteiras:
+                    # 1. Limpa as transações da primeira carteira do usuário
+                    carteira_id_para_limpar = carteiras[0]['id']
+                    db_manager.delete_all_transacoes_from_carteira(carteira_id_para_limpar)
+                    
+                    # 2. Limpar a alocação ideal do CSV
+                    ALOCACAO_FILE = "alocacao_ideal.csv"
+                    if os.path.exists(ALOCACAO_FILE):
+                        try:
+                            df_alocacao = pd.read_csv(ALOCACAO_FILE)
+                            if 'email_usuario' in df_alocacao.columns:
+                                df_alocacao_limpo = df_alocacao[df_alocacao['email_usuario'] != email_usuario]
+                                df_alocacao_limpo.to_csv(ALOCACAO_FILE, index=False)
+                        except pd.errors.EmptyDataError:
+                            pass
+
+                    # 3. Limpar o histórico de aportes
+                    HISTORICO_APORTES_FILE = "historico_aportes.csv"
+                    if os.path.exists(HISTORICO_APORTES_FILE):
+                        try:
+                            df_aportes = pd.read_csv(HISTORICO_APORTES_FILE)
+                            if 'email_usuario' in df_aportes.columns:
+                                df_aportes_limpo = df_aportes[df_aportes['email_usuario'] != email_usuario]
+                                df_aportes_limpo.to_csv(HISTORICO_APORTES_FILE, index=False)
+                        except pd.errors.EmptyDataError:
+                            pass
+                            
+                    # 4. Limpar os alertas de preço
+                    ALERTAS_FILE = "alertas.csv"
+                    if os.path.exists(ALERTAS_FILE):
+                        try:
+                            df_alertas = pd.read_csv(ALERTAS_FILE)
+                            if 'email_usuario' in df_alertas.columns:
+                                df_alertas_limpo = df_alertas[df_alertas['email_usuario'] != email_usuario]
+                                df_alertas_limpo.to_csv(ALERTAS_FILE, index=False)
+                        except pd.errors.EmptyDataError:
+                            pass
+
+                    st.toast("Todos os dados da sua carteira foram removidos com sucesso.", icon="✅")
+                    st.cache_data.clear()
+                    st.rerun()
+                else:
+                    st.warning("Nenhuma carteira encontrada para limpar.")
+            except Exception as e:
+                st.error(f"Ocorreu um erro ao limpar a carteira: {e}")
+
     
     with st.form("form_add_ativo", clear_on_submit=True):
         st.subheader("Adicionar Nova Transação")
@@ -1876,7 +2552,7 @@ def pagina_carteira():
                 if dados_validacao.empty:
                     st.error(f"O ticker '{ticker_final}' parece ser inválido ou não possui dados recentes.")
                 else:
-                    adicionar_ativo_carteira(email_usuario, ticker_final, quantidade, preco_compra, data_compra, tipo_transacao)
+                    adicionar_ativo_carteira(carteira_id_atual, ticker_final, quantidade, preco_compra, data_compra, tipo_transacao)
                     st.success(f"{tipo_transacao} de {ticker_final} adicionada com sucesso!")
                     st.rerun()
             else:
@@ -1886,7 +2562,7 @@ def pagina_carteira():
     st.subheader("Composição Atual")
     
     with st.spinner("Atualizando dados da carteira..."):
-        dados_carteira = calcular_dados_carteira(email_usuario)
+        dados_carteira = calcular_dados_carteira(carteira_id_atual)
         verificar_e_enviar_alertas(email_usuario, dados_carteira)
 
     if dados_carteira.get("erro") == "Carteira vazia":
@@ -1944,6 +2620,42 @@ def pagina_carteira():
             if dados_carteira['valor_atual_total'] > 0:
                 posicao_atual_df['% Atual'] = (posicao_atual_df['Valor Atual'] / dados_carteira['valor_atual_total']) * 100
                 
+                # Distribuição por setores
+                st.markdown("### 📈 Distribuição por Setores")
+                setores = {}
+                for _, row in posicao_atual_df.iterrows():
+                    ticker = row['ticker']
+                    try:
+                        info = yf.Ticker(ticker).info
+                        setor = info.get('sector', 'Outros')
+                        valor = row['Valor Atual']
+                        setores[setor] = setores.get(setor, 0) + valor
+                    except:
+                        setores['Outros'] = setores.get('Outros', 0) + row['Valor Atual']
+                
+                if setores:
+                    # Calcula percentuais
+                    total_valor = sum(setores.values())
+                    setores_percent = {k: (v/total_valor)*100 for k, v in setores.items()}
+                    
+                    col1, col2 = st.columns(2)
+                    with col1:
+                        # Gráfico de pizza por setores
+                        fig_setores = px.pie(
+                            values=list(setores_percent.values()),
+                            names=list(setores_percent.keys()),
+                            title='Distribuição por Setores',
+                            hole=.3
+                        )
+                        st.plotly_chart(fig_setores, use_container_width=True)
+                    
+                    with col2:
+                        # Tabela de setores
+                        st.markdown("**Detalhamento por Setor:**")
+                        for setor, percentual in sorted(setores_percent.items(), key=lambda x: x[1], reverse=True):
+                            st.write(f"• {setor}: {percentual:.1f}%")
+                
+                st.markdown("### 💼 Distribuição por Ativos")
                 # Coleta todos os tickers únicos para garantir cores consistentes
                 all_tickers_in_charts = set(posicao_atual_df['ticker'].tolist())
                 col1, col2 = st.columns(2)
@@ -2010,135 +2722,127 @@ def pagina_carteira():
                         else:
                             st.warning("Não foi possível calcular a distribuição básica.")
                 
+                # Lógica para o botão de Redistribuição por IA
                 with col2:
                     if st.button("🧠 Redistribuição por IA", use_container_width=True, help="Cálculo avançado com análise inteligente e ML"):
                         with st.spinner("Analisando carteira com IA e ML..."):
-                            # Treina o modelo ML se necessário
                             if ML_AVAILABLE and not ml_calculator.is_trained:
                                 st.info("Treinando modelo de ML para análise de performance...")
                                 ml_calculator.train_model()
                             elif not ML_AVAILABLE:
                                 st.warning("Funcionalidade ML não disponível. Instale scikit-learn: pip install scikit-learn")
                             
-                            distribuicao_ia = _calcular_distribuicao_ia(posicao_atual_df)
+                            resultado_ia = _calcular_distribuicao_ia(posicao_atual_df)
                         
-                        if distribuicao_ia:
-                            # Salva automaticamente a distribuição calculada pela IA
-                            for ticker, percentual in distribuicao_ia.items():
-                                salvar_alocacao_ideal(email_usuario, ticker, percentual)
-                            
-                            st.success("🧠 Alocação por IA com ML calculada!")
+                        if resultado_ia:
+                            # Armazena preview específico para a carteira atual
+                            preview_key = f"alocacao_preview_{carteira_id_atual}"
+                            st.session_state[preview_key] = resultado_ia
                             st.rerun()
                         else:
                             st.warning("Não foi possível calcular a distribuição por IA.")
-                    
-                # Carrega a alocação ideal (agora calculada automaticamente)
-                alocacao_ideal_df = carregar_alocacao_ideal_usuario(email_usuario)
                 
-                if not alocacao_ideal_df.empty:
-                    if '% Atual' not in posicao_atual_df.columns:
-                        if dados_carteira['valor_atual_total'] > 0:
-                            posicao_atual_df['% Atual'] = (posicao_atual_df['Valor Atual'] / dados_carteira['valor_atual_total']) * 100
-                        else:
-                            posicao_atual_df['% Atual'] = 0
+                # Seção de pré-visualização da alocação da IA
+                preview_key = f"alocacao_preview_{carteira_id_atual}"
+                if preview_key in st.session_state and st.session_state[preview_key] is not None:
+                    preview = st.session_state[preview_key]
+                    distribuicao_sugerida = preview.get('distribuicao', {}) if isinstance(preview, dict) else {}
+                    justificativas = preview.get('justificativas', {}) if isinstance(preview, dict) else {}
 
-                    alocacao_df_merged = pd.merge(posicao_atual_df[['ticker', '% Atual', 'Valor Atual']], alocacao_ideal_df, on='ticker', how='left').fillna(0)
+                    if distribuicao_sugerida:  # Só mostra se há distribuição
+                        st.subheader("📊 Pré-visualização da Alocação Sugerida pela IA")
+                        
+                        for ticker, percentual in distribuicao_sugerida.items():
+                            with st.container(border=True):
+                                st.markdown(f"**{ticker.replace('.SA', '')}**: {percentual:.1f}%")
+                                with st.expander("Ver justificativa do score"):
+                                    for reason in justificativas.get(ticker, ["N/A"]):
+                                        st.markdown(f"- {reason}")
+                        
+                        st.markdown("---")
+                        c1, c2 = st.columns(2)
+                        with c1:
+                            if st.button("✅ Confirmar e Salvar Alocação", use_container_width=True, type="primary", key="confirmar_alocacao_ia"):
+                                try:
+                                    df_para_salvar = pd.DataFrame(list(distribuicao_sugerida.items()), columns=['ticker', 'percentual_alvo'])
+                                    sucesso = salvar_alocacao_ideal_usuario(email_usuario, df_para_salvar) # A função já exibe st.error em caso de falha.
+                                    if sucesso:
+                                        st.success("✅ Alocação salva com sucesso!")
+                                    
+                                    # Limpa o estado da pré-visualização e recarrega a página para remover a seção de preview.
+                                    if preview_key in st.session_state:
+                                        del st.session_state[preview_key]
+                                    st.rerun()
+                                except Exception as e:
+                                    st.error(f"Ocorreu um erro crítico ao salvar a alocação: {e}")
+                                    # Garante que o preview seja limpo mesmo em caso de erro inesperado para não travar a tela.
+                                    if preview_key in st.session_state:
+                                        del st.session_state[preview_key]
+                                    st.rerun()
 
-                    st.markdown("**Comparação: Atual vs Ideal**")
-                    ch1, ch2, ch3, ch4 = st.columns([2, 2, 2, 3])
-                    ch1.markdown("**Ativo**"); ch2.markdown("**% Atual**"); ch3.markdown("**% Ideal**"); ch4.markdown("**Ajuste Necessário (R$)**")
+                        with c2:
+                            if st.button("❌ Cancelar", use_container_width=True, key="cancelar_alocacao_ia"):
+                                if preview_key in st.session_state:
+                                    del st.session_state[preview_key]
+                                st.rerun()
+                        
+                        # Botão de emergência se a pré-visualização não sumir
+                        if st.button("🗑️ Limpar Pré-visualização ", key="limpar_preview_emergencia"):
+                            for key in list(st.session_state.keys()):
+                                if 'alocacao' in key.lower():
+                                    del st.session_state[key]
+                            st.rerun()
+                    else:
+                        # Remove preview vazio
+                        if preview_key in st.session_state:
+                            del st.session_state[preview_key]
+                            st.rerun()
 
-                    for index, row in alocacao_df_merged.iterrows():
-                        c1, c2, c3, c4 = st.columns([2, 2, 2, 3])
-                        c1.write(f"**{row['ticker'].replace('.SA', '')}**")
-                        c2.write(f"{row['% Atual']:.1f}%")
-                        c3.write(f"{row['percentual_alvo']:.1f}%")
-
-                        valor_total_carteira = dados_carteira['valor_atual_total']
-                        if valor_total_carteira > 0 and pd.notna(row.get('Valor Atual')):
-                            valor_alvo_ativo = valor_total_carteira * (row['percentual_alvo'] / 100.0)
-                            ajuste_necessario = valor_alvo_ativo - row['Valor Atual']
-                            
-                            cor = "green" if ajuste_necessario > 0 else "red" if ajuste_necessario < 0 else "gray"
-                            sinal = "Comprar" if ajuste_necessario > 0 else "Vender" if ajuste_necessario < 0 else "Manter"
-                            
-                            if sinal == "Manter":
-                                texto_ajuste = f"<div style='color:{cor}; text-align: left;'>R$ 0,00</div>"
-                            else:
-                                texto_ajuste = f"<div style='color:{cor}; text-align: left;'>{sinal} {formatar_real(abs(ajuste_necessario))}</div>"
-                            c4.markdown(texto_ajuste, unsafe_allow_html=True)
-                        else:
-                            c4.write("N/A")
+                # Só carrega a alocação ideal salva se não estiver mostrando preview
+                if not st.session_state.get(preview_key):
+                    # Carrega a alocação ideal salva
+                    alocacao_ideal_df = carregar_alocacao_ideal_usuario(email_usuario)
                     
-                    # Mostra a distribuição atual se existir
                     if not alocacao_ideal_df.empty:
-                        st.markdown("**Distribuição Atual:**")
-                        for _, row in alocacao_ideal_df.iterrows():
-                            st.write(f"• {row['ticker'].replace('.SA', '')}: {row['percentual_alvo']:.1f}%")
-                    
-                    # Seção para distribuir aporte de acordo com a alocação ideal
-                    st.markdown("---")
-                    st.markdown("### 💰 Distribuição de Aporte")
-                    st.info("Distribua um novo aporte de acordo com a alocação ideal da carteira.")
-                    
-                    valor_aporte = st.number_input("Valor do aporte (R$)", min_value=0.0, value=1000.0, step=100.0, format="%.2f")
-                    
-                    if st.button("Calcular Distribuição do Aporte", use_container_width=True, type="primary"):
-                        if valor_aporte > 0 and not alocacao_ideal_df.empty:
-                            st.markdown("#### Distribuição do Aporte")
-                            st.markdown("Baseado na sua alocação ideal, o aporte deve ser distribuído da seguinte forma:")
-                            
-                            # Criar tabela de distribuição
-                            distribuicao_aporte = []
-                            for _, row in alocacao_ideal_df.iterrows():
-                                ticker = row['ticker']
-                                percentual = row['percentual_alvo']
-                                valor_distribuido = valor_aporte * (percentual / 100.0)
-                                
-                                # Calcular quantidade aproximada de ações que podem ser compradas
-                                preco_atual = None
-                                for _, pos_row in posicao_atual_df.iterrows():
-                                    if pos_row['ticker'] == ticker and pd.notna(pos_row.get('Preço Atual')):
-                                        preco_atual = pos_row['Preço Atual']
-                                        break
-                                
-                                if preco_atual and preco_atual > 0:
-                                    qtd_acoes = valor_distribuido / preco_atual
-                                    distribuicao_aporte.append({
-                                        "Ativo": ticker.replace('.SA', ''),
-                                        "Alocação (%)": f"{percentual:.1f}%",
-                                        "Valor (R$)": formatar_real(valor_distribuido),
-                                        "Preço Atual (R$)": formatar_real(preco_atual),
-                                        "Qtd. Aproximada": f"{int(qtd_acoes)} ações"
-                                    })
-                                else:
-                                    distribuicao_aporte.append({
-                                        "Ativo": ticker.replace('.SA', ''),
-                                        "Alocação (%)": f"{percentual:.1f}%",
-                                        "Valor (R$)": formatar_real(valor_distribuido),
-                                        "Preço Atual (R$)": "N/A",
-                                        "Qtd. Aproximada": "N/A"
-                                    })
-                            
-                            # Exibir tabela de distribuição
-                            df_aporte = pd.DataFrame(distribuicao_aporte)
-                            st.dataframe(df_aporte, use_container_width=True, hide_index=True)
-                            
-                            # Exibir gráfico de pizza da distribuição do aporte
-                            fig_aporte = px.pie(
-                                alocacao_ideal_df,
-                                values='percentual_alvo',
-                                names='ticker',
-                                title=f'Distribuição do Aporte de {formatar_real(valor_aporte)}',
-                                hole=.3
-                            )
-                            st.plotly_chart(fig_aporte, use_container_width=True)
-                        else:
-                            if valor_aporte <= 0:
-                                st.warning("O valor do aporte deve ser maior que zero.")
+                        if '% Atual' not in posicao_atual_df.columns:
+                            if dados_carteira['valor_atual_total'] > 0:
+                                posicao_atual_df['% Atual'] = (posicao_atual_df['Valor Atual'] / dados_carteira['valor_atual_total']) * 100
                             else:
-                                st.warning("Defina sua alocação ideal primeiro para calcular a distribuição do aporte.")
-                
+                                posicao_atual_df['% Atual'] = 0
+
+                        alocacao_df_merged = pd.merge(posicao_atual_df[['ticker', '% Atual', 'Valor Atual']], alocacao_ideal_df, on='ticker', how='left').fillna(0)
+
+                        st.markdown("**Comparação: Atual vs Ideal**")
+                        ch1, ch2, ch3, ch4 = st.columns([2, 2, 2, 3])
+                        ch1.markdown("**Ativo**"); ch2.markdown("**% Atual**"); ch3.markdown("**% Ideal**"); ch4.markdown("**Ajuste Necessário (R$)**")
+
+                        for index, row in alocacao_df_merged.iterrows():
+                            c1, c2, c3, c4 = st.columns([2, 2, 2, 3])
+                            c1.write(f"**{row['ticker'].replace('.SA', '')}**")
+                            c2.write(f"{row['% Atual']:.1f}%")
+                            c3.write(f"{row['percentual_alvo']:.1f}%")
+
+                            valor_total_carteira = dados_carteira['valor_atual_total']
+                            if valor_total_carteira > 0 and pd.notna(row.get('Valor Atual')):
+                                valor_alvo_ativo = valor_total_carteira * (row['percentual_alvo'] / 100.0)
+                                ajuste_necessario = valor_alvo_ativo - row['Valor Atual']
+                                
+                                cor = "green" if ajuste_necessario > 0 else "red" if ajuste_necessario < 0 else "gray"
+                                sinal = "Comprar" if ajuste_necessario > 0 else "Vender" if ajuste_necessario < 0 else "gray"
+                                
+                                if sinal == "Manter":
+                                    texto_ajuste = f"<div style='color:{cor}; text-align: left;'>R$ 0,00</div>"
+                                else:
+                                    texto_ajuste = f"<div style='color:{cor}; text-align: left;'>{sinal} {formatar_real(abs(ajuste_necessario))}</div>"
+                                c4.markdown(texto_ajuste, unsafe_allow_html=True)
+                            else:
+                                c4.write("N/A")
+                        
+                        # Mostra a distribuição atual se existir
+                        if not alocacao_ideal_df.empty:
+                            st.markdown("**Distribuição Atual:**")
+                            for _, row in alocacao_ideal_df.iterrows():
+                                st.write(f"• {row['ticker'].replace('.SA', '')}: {row['percentual_alvo']:.1f}%")                
                 # Seção de análise ML
                 with st.expander("🤖 Análise de Performance por ML", expanded=False):
                     st.info("Esta análise usa machine learning para prever a probabilidade de performance futura das ações.")
@@ -2185,58 +2889,213 @@ def pagina_carteira():
                             st.markdown("🔴 **Vermelho**: Baixa probabilidade (<40%)")
                             st.markdown("**Penalidade**: Fator de redução aplicado na distribuição por IA")
 
+            # Seção de Aporte Inteligente
+            with st.expander("💰 Calculadora de Aporte Inteligente", expanded=False):
+                st.info("💡 Calcule como distribuir um novo aporte para rebalancear sua carteira de forma inteligente.")
+
+                with st.form("form_aporte"):
+                    col1, col2 = st.columns(2)
+                    with col1:
+                        valor_aporte = st.number_input("Valor do Aporte (R$)", min_value=100.0, value=1000.0, step=100.0, format="%.2f", key="aporte_valor")
+                    with col2:
+                        valor_minimo = st.number_input("Valor Mínimo por Ativo (R$)", min_value=50.0, value=100.0, step=50.0, format="%.2f", key="aporte_minimo")
+                    
+                    st.markdown("##### 🎯 Defina sua Estratégia de Aporte")
+                    col_w1, col_w2 = st.columns(2)
+                    with col_w1:
+                        peso_rebalanceamento = st.slider("Peso: Rebalanceamento", 0, 100, 70, help="Prioriza ativos mais distantes da sua alocação ideal.")
+                        peso_valor = st.slider("Peso: Valor (P/L baixo)", 0, 100, 10, help="Prioriza ativos considerados 'baratos' pelo P/L.")
+                    with col_w2:
+                        peso_qualidade = st.slider("Peso: Qualidade (ROE alto)", 0, 100, 10, help="Prioriza empresas com alta rentabilidade sobre o patrimônio.")
+                        peso_renda = st.slider("Peso: Renda (DY alto)", 0, 100, 10, help="Prioriza bons pagadores de dividendos.")
+
+                    total_pesos = peso_rebalanceamento + peso_valor + peso_qualidade + peso_renda
+                    if abs(total_pesos - 100) > 1:
+                        st.warning(f"A soma dos pesos deve ser 100%. Soma atual: {total_pesos}%")
+                    
+                    submitted = st.form_submit_button("🧮 Calcular Distribuição", use_container_width=True, disabled=(abs(total_pesos - 100) > 1))
+
+                if submitted:
+                    pesos_estrategia = {'rebalanceamento': peso_rebalanceamento, 'valor': peso_valor, 'qualidade': peso_qualidade, 'renda': peso_renda}
+                    alocacao_ideal_df = carregar_alocacao_ideal_usuario(email_usuario)
+                    if alocacao_ideal_df.empty:
+                        st.warning("⚠️ Defina sua alocação ideal primeiro usando os botões de redistribuição acima.")
+                        st.session_state.resultado_aporte = None
+                    else:
+                        with st.spinner("Calculando distribuição inteligente do aporte..."):
+                            st.session_state.resultado_aporte = calcular_distribuicao_aporte_inteligente(
+                                valor_aporte=valor_aporte,
+                                posicao_atual_df=posicao_atual_df,
+                                alocacao_ideal_df=alocacao_ideal_df,
+                                dados_carteira=dados_carteira,
+                                pesos_estrategia=pesos_estrategia,
+                                valor_minimo=valor_minimo
+                            )
+
+                if 'resultado_aporte' in st.session_state and st.session_state.resultado_aporte:
+                    resultado_aporte = st.session_state.resultado_aporte
+                    st.success(f"✅ Distribuição calculada para {formatar_real(st.session_state.aporte_valor)}")
+                    
+                    # Resumo do aporte
+                    col1, col2, col3, col4 = st.columns(4)
+                    col1.metric("Valor Distribuído", formatar_real(resultado_aporte['valor_total']))
+                    col2.metric("Nº de Ativos", resultado_aporte['num_ativos'])
+                    col3.metric("Valor Não Utilizado", formatar_real(resultado_aporte['valor_nao_utilizado']))
+                    col4.metric("Impacto na Carteira", f"{resultado_aporte.get('impacto_rebalanceamento', 0):.1f}%")
+                    
+                    # Tabela de distribuição
+                    st.markdown("**📊 Distribuição Recomendada:**")
+                    distribuicao_df = pd.DataFrame(resultado_aporte['distribuicao'])
+                    
+                    # Ordena por prioridade e valor (com verificação de segurança)
+                    if 'Prioridade' in distribuicao_df.columns:
+                        ordem_prioridade = {'Alta': 1, 'Média': 2, 'Baixa': 3}
+                        distribuicao_df['Ordem'] = distribuicao_df['Prioridade'].map(ordem_prioridade)
+                        sort_columns = ['Ordem', 'Valor Numérico'] if 'Valor Numérico' in distribuicao_df.columns else ['Ordem']
+                        distribuicao_df = distribuicao_df.sort_values(sort_columns, ascending=[True, False])
+                    else:
+                        # Se não tem coluna Prioridade, ordena apenas por valor
+                        if 'Valor Numérico' in distribuicao_df.columns:
+                            distribuicao_df = distribuicao_df.sort_values('Valor Numérico', ascending=False)
+                    
+                    # Exibe tabela formatada
+                    for _, row in distribuicao_df.iterrows():
+                        cols = st.columns([2, 2, 2, 1, 2, 1])
+                        
+                        # Cor da prioridade (com verificação de segurança)
+                        if 'Prioridade' in row:
+                            cor_prioridade = "red" if row['Prioridade'] == "Alta" else "orange" if row['Prioridade'] == "Média" else "gray"
+                        else:
+                            cor_prioridade = "gray"
+                        
+                        cols[0].write(f"**{row['Ativo']}**")
+                        cols[1].write(row['Valor (R$)'])
+                        cols[2].write(row['Preço Atual (R$)'])
+                        cols[3].write(row['Quantidade'])
+                        cols[4].write(row['Desbalanceamento'])
+                        prioridade_texto = row.get('Prioridade', 'N/A')
+                        cols[5].markdown(f"<span style='color:{cor_prioridade}; font-weight:bold;'>{prioridade_texto}</span>", unsafe_allow_html=True)
+                    
+                    # Dicas de execução
+                    st.markdown("**💡 Dicas para Execução:**")
+                    st.markdown("• **Prioridade Alta (🔴)**: Execute primeiro - ativos mais desbalanceados")
+                    st.markdown("• **Prioridade Média (🟡)**: Execute se houver recursos suficientes")
+                    st.markdown("• **Prioridade Baixa (⚫)**: Execute por último ou considere pular")
+                    st.markdown("• Considere executar as ordens em horários de maior liquidez (10h-16h)")
+                    
+                    # Botão para efetivar e salvar
+                    if st.button("✅ Efetivar Aporte e Salvar no Histórico", use_container_width=True, type="primary"):
+                        sucessos = 0
+                        erros = 0
+                        
+                        # 1. Salvar no histórico
+                        with st.spinner("Salvando registro do aporte..."):
+                            distribuicao_dict = {row['Ativo']: row['Valor Numérico'] for _, row in distribuicao_df.iterrows()}
+                            if not salvar_aporte_historico(email_usuario, resultado_aporte['valor_total'], distribuicao_dict, tipo="Aporte Inteligente"):
+                                st.error("Erro ao salvar aporte no histórico. A efetivação foi cancelada.")
+                                return # Aborta a operação se não conseguir salvar o histórico
+
+                        # 2. Efetivar na carteira
+                        with st.spinner("Adicionando transações à carteira..."):
+                            for _, row in distribuicao_df.iterrows():
+                                try:
+                                    ticker_para_add = f"{row['Ativo']}.SA"
+                                    quantidade_para_add = row['Quantidade Numérica']
+                                    preco_para_add = row['Preço Numérico']
+                                    data_compra = datetime.now().date()
+                                    adicionar_ativo_carteira(email_usuario, ticker_para_add, quantidade_para_add, preco_para_add, data_compra, "Compra")
+                                    sucessos += 1
+                                except Exception as e:
+                                    st.error(f"Erro ao adicionar {row['Ativo']}: {e}")
+                                    erros += 1
+                        
+                        st.success(f"Aporte efetivado! {sucessos} transações adicionadas e registro salvo no histórico.")
+                        del st.session_state.resultado_aporte
+                        st.rerun()
+                elif 'resultado_aporte' in st.session_state and st.session_state.resultado_aporte is None and submitted:
+                    st.error("Não foi possível calcular a distribuição do aporte.")
+                
+                # Histórico de aportes
+                st.markdown("---")
+                st.markdown("**📈 Histórico de Aportes**")
+                
+                historico_aportes = carregar_historico_aportes(email_usuario)
+                
+                if not historico_aportes.empty:
+                    historico_recente = historico_aportes.tail(5).sort_values('data', ascending=False)
+                    
+                    for _, aporte in historico_recente.iterrows():
+                        data_aporte = pd.to_datetime(aporte['data']).strftime('%d/%m/%Y %H:%M')
+                        valor_aporte_hist = aporte['valor']
+                        
+                        with st.expander(f"💰 {formatar_real(valor_aporte_hist)} - {data_aporte}"):
+                            try:
+                                import ast
+                                distribuicao_salva = ast.literal_eval(aporte['distribuicao'])
+                                for ativo, valor in distribuicao_salva.items():
+                                    st.write(f"• **{ativo}**: {formatar_real(valor)}")
+                            except Exception as e:
+                                st.write(f"Detalhes da distribuição não disponíveis: {e}")
+                else:
+                    st.info("Nenhum aporte registrado ainda. Calcule e salve um aporte para ver o histórico.")
+
             alertas_usuario = carregar_alertas_usuario(email_usuario)
             if not alertas_usuario.empty:
                 posicao_atual_df = pd.merge(posicao_atual_df, alertas_usuario[['ticker', 'preco_alvo']], on='ticker', how='left')
             else:
                 posicao_atual_df['preco_alvo'] = None
-            posicao_atual_df['preco_alvo'].fillna(0.0, inplace=True)
+            posicao_atual_df['preco_alvo'] = posicao_atual_df['preco_alvo'].fillna(0.0)
             
             st.subheader("Posição Atual e Alertas de Preço")
-            header_cols = st.columns([2, 1, 2, 2, 2, 1.5, 1.5, 3])
-            headers = ['Ticker', 'Qtd.', 'Preço Médio', 'Preço Atual', 'Valor Atual', 'Lucro Não Realizado', 'Prejuízo Não Realizado', 'Alerta de Preço (R$)']
+            header_cols = st.columns([2, 1, 2, 2, 2, 2, 1.5, 1.5, 3])
+            headers = ['Ticker', 'Qtd.', 'Preço Médio', 'Preço Médio Líquido', 'Preço Atual', 'Valor Atual', 'Lucro Não Realizado', 'Prejuízo Não Realizado', 'Alerta de Preço (R$)']
             for col, header in zip(header_cols, headers): col.markdown(f"**{header}**")
             st.markdown("---")
 
             for index, row in posicao_atual_df.iterrows():
-                row_cols = st.columns([2, 1, 2, 2, 2, 1.5, 1.5, 3])
+                row_cols = st.columns([2, 1, 2, 2, 2, 2, 1.5, 1.5, 3])
                 row_cols[0].write(f"**{row['ticker']}**")
                 row_cols[1].write(f"{row['quantidade_atual']:.2f}")
                 row_cols[2].write(formatar_real(row['preco_medio_ponderado']))
 
+                # Coluna Preço Médio Líquido
+                preco_liquido = row['preco_medio_liquido']
+                cor_preco_liquido = "green" if preco_liquido < 0 else "inherit"
+                row_cols[3].markdown(f"<span style='color:{cor_preco_liquido}'>{formatar_real(preco_liquido)}</span>", unsafe_allow_html=True)
+
                 # Verifica se os dados de mercado estão disponíveis antes de formatar
                 preco_atual_str = formatar_real(row['Preço Atual']) if pd.notna(row['Preço Atual']) else "N/A"
-                row_cols[3].write(preco_atual_str)
+                row_cols[4].write(preco_atual_str)
 
                 valor_atual_str = formatar_real(row['Valor Atual']) if pd.notna(row['Valor Atual']) else "N/A"
-                row_cols[4].write(valor_atual_str)
+                row_cols[5].write(valor_atual_str)
 
                 # Separar lucro e prejuízo não realizados
                 if pd.notna(row['Lucro/Prejuízo Não Realizado']):
                     lp_valor = row['Lucro/Prejuízo Não Realizado']
                     if lp_valor > 0:
-                        row_cols[5].markdown(f"<span style='color:green'>{formatar_real(lp_valor)}</span>", unsafe_allow_html=True)
-                        row_cols[6].write("-")
+                        row_cols[6].markdown(f"<span style='color:green'>{formatar_real(lp_valor)}</span>", unsafe_allow_html=True)
+                        row_cols[7].write("-")
                     else:
-                        row_cols[5].write("-")
-                        row_cols[6].markdown(f"<span style='color:red'>{formatar_real(abs(lp_valor))}</span>", unsafe_allow_html=True)
+                        row_cols[6].write("-")
+                        row_cols[7].markdown(f"<span style='color:red'>{formatar_real(abs(lp_valor))}</span>", unsafe_allow_html=True)
                 else:
-                    row_cols[5].write("N/A")
                     row_cols[6].write("N/A")
+                    row_cols[7].write("N/A")
                 
-                with row_cols[7]:
+                with row_cols[8]:
                     valor_input = st.number_input("Preço Alvo", min_value=0.0, value=float(row['preco_alvo']), format="%.2f", label_visibility="collapsed", key=f"alert_input_{row['ticker']}")
                     if st.button("Salvar", key=f"save_alert_{row['ticker']}", use_container_width=True):
                         salvar_alerta(email_usuario, row['ticker'], valor_input)
 
     with st.expander("Gerenciar Transações Individuais", expanded=True):
-        carteira_individual_df = carregar_carteira_usuario(email_usuario)
+        carteira_individual_df = carregar_carteira_usuario(carteira_id_atual)
         if carteira_individual_df.empty:
             st.write("Nenhuma transação para gerenciar.")
         else:
             if 'tipo' not in carteira_individual_df.columns:
                 carteira_individual_df['tipo'] = 'Compra'
-            carteira_individual_df['tipo'].fillna('Compra', inplace=True)
+            carteira_individual_df['tipo'] = carteira_individual_df['tipo'].fillna('Compra')
 
             c = st.columns([1, 3, 2, 2, 2, 1, 1])
             c[0].write("**Tipo**"); c[1].write("**Ticker**"); c[2].write("**Qtd.**"); c[3].write("**Preço**"); c[4].write("**Data**")
@@ -2250,10 +3109,10 @@ def pagina_carteira():
                 c[3].write(formatar_real(row['preco_compra']))
                 c[4].write(f"{pd.to_datetime(row['data_compra']).strftime('%d/%m/%Y')}")
                 if c[5].button("✏️", key=f"edit_carteira_{index}", help="Editar esta transação"):
-                    st.session_state.editing_transaction_id = index
+                    st.session_state.editing_transaction_id = row['id']
                     st.rerun()
                 if c[6].button("🗑️", key=f"delete_carteira_{index}", help="Remover esta transação"):
-                    remover_ativo_carteira(email_usuario, index)
+                    remover_ativo_carteira(row['id'])
                     st.toast(f"Transação de {row['ticker']} removida!", icon="🗑️")
                     st.rerun()
     st.markdown("""
@@ -2271,7 +3130,6 @@ def pagina_carteira():
 WATCHLIST_FILE = "watchlist.csv"
 
 def carregar_watchlist_usuario(email_usuario):
-    """Carrega a watchlist de um usuário específico."""
     if not os.path.exists(WATCHLIST_FILE):
         return []
     df = pd.read_csv(WATCHLIST_FILE)
@@ -2279,13 +3137,11 @@ def carregar_watchlist_usuario(email_usuario):
     return user_watchlist['ticker'].tolist()
 
 def adicionar_ticker_watchlist(email_usuario, ticker):
-    """Adiciona um ticker à watchlist de um usuário."""
     if not os.path.exists(WATCHLIST_FILE):
         df = pd.DataFrame(columns=['email_usuario', 'ticker'])
         df.to_csv(WATCHLIST_FILE, index=False)
     else:
         df = pd.read_csv(WATCHLIST_FILE)
-
     if not ((df['email_usuario'] == email_usuario) & (df['ticker'] == ticker)).any():
         novo_item = pd.DataFrame([{'email_usuario': email_usuario, 'ticker': ticker}])
         df = pd.concat([df, novo_item], ignore_index=True)
@@ -2296,17 +3152,133 @@ def adicionar_ticker_watchlist(email_usuario, ticker):
     st.rerun()
 
 def remover_ticker_watchlist(email_usuario, ticker):
-    """Remove um ticker da watchlist de um usuário."""
     if not os.path.exists(WATCHLIST_FILE):
         return
     df = pd.read_csv(WATCHLIST_FILE)
-    
     filtro = (df['email_usuario'] == email_usuario) & (df['ticker'] == ticker)
     if filtro.any():
         df = df[~filtro]
         df.to_csv(WATCHLIST_FILE, index=False)
         st.toast(f"'{ticker.replace('.SA', '')}' removido da watchlist.", icon="🗑️")
     st.rerun()
+
+def pagina_watchlist():
+    """Renderiza a página da watchlist do usuário com mais informações e visualizações."""
+    st.header("👁️ Minha Watchlist")
+    email_usuario = st.session_state.usuario_logado['email']
+
+    # Formulário para adicionar ticker
+    with st.form("form_add_watchlist", clear_on_submit=True):
+        ticker_input = st.text_input("🔍 Adicionar ação para acompanhar:", placeholder="MGLU3, WEGE3, TSLA...", help="💡 Digite o código da ação que você quer monitorar").upper()
+        if st.form_submit_button("Adicionar", use_container_width=True):
+            if ticker_input:
+                ticker_final = ticker_input
+                if '.' not in ticker_final and any(char.isdigit() for char in ticker_final):
+                    ticker_final = f"{ticker_final}.SA"
+                
+                with st.spinner(f"Validando {ticker_final}..."):
+                    dados_validacao = yf.Ticker(ticker_final).history(period="5d")
+                
+                if dados_validacao.empty:
+                    st.error(f"Ticker '{ticker_final}' inválido ou sem dados recentes.")
+                else:
+                    adicionar_ticker_watchlist(email_usuario, ticker_final)
+    
+    st.markdown("---")
+    watchlist = carregar_watchlist_usuario(email_usuario)
+
+    if not watchlist:
+        st.info("Sua watchlist está vazia. Adicione um ticker acima.")
+        return
+
+    st.subheader("Ativos Acompanhados")
+    
+    # Otimiza o carregamento dos dados
+    with st.spinner("Atualizando dados da watchlist..."):
+        dados_info = {ticker: obter_info_empresa(ticker) for ticker in watchlist}
+        hist_30d_raw = yf.download(tickers=watchlist, period="30d", progress=False, auto_adjust=True)
+        analises_tecnicas = {ticker: obter_analise_tecnica_tradingview(ticker) for ticker in watchlist}
+        noticias_watchlist = obter_noticias_ativos(watchlist)
+
+    for ticker in sorted(watchlist):
+        info = dados_info.get(ticker, {})
+        
+        hist_ticker = None
+        if not hist_30d_raw.empty:
+            if len(watchlist) > 1:
+                hist_ticker = hist_30d_raw['Close'][ticker]
+            else:
+                hist_ticker = hist_30d_raw['Close']
+        
+        with st.container(border=True):
+            col1, col2, col3, col4, col5 = st.columns([2.5, 1.5, 2.5, 2, 2.5])
+
+            with col1:
+                nome_empresa = info.get('longName', ticker.replace('.SA', ''))
+                setor = info.get('sector', 'N/A')
+                st.markdown(f"**{nome_empresa}**")
+                st.caption(f"{ticker.replace('.SA', '')} • {setor}")
+
+            with col2:
+                pe = info.get('trailingPE')
+                dy = info.get('dividendYield')
+                st.metric("P/L", f"{pe:.2f}" if pe is not None and pd.notna(pe) else "N/A", help="Preço / Lucro")
+                st.metric("DY", f"{dy*100:.2f}%" if dy is not None and pd.notna(dy) else "N/A", help="Dividend Yield")
+
+            with col3:
+                st.markdown("**Tendência (30d)**")
+                fig_spark = criar_grafico_sparkline(hist_ticker)
+                if fig_spark:
+                    st.plotly_chart(fig_spark, use_container_width=True)
+
+            with col4:
+                preco_atual = info.get('currentPrice') or info.get('regularMarketPrice')
+                variacao = None
+                if hist_ticker is not None and not hist_ticker.empty and len(hist_ticker.dropna()) >= 2 and preco_atual:
+                    preco_anterior = hist_ticker.dropna().iloc[-2]
+                    if preco_anterior > 0:
+                        variacao = ((preco_atual - preco_anterior) / preco_anterior) * 100
+                st.metric("Preço Atual", formatar_real(preco_atual) if preco_atual else "N/A", f"{variacao:+.2f}%" if variacao is not None else "")
+
+            with col5:
+                analise_tecnica = analises_tecnicas.get(ticker, {})
+                if "erro" not in analise_tecnica:
+                    rec = analise_tecnica.get('recomendacao', 'NEUTRO')
+                    rec_map = {"STRONG_BUY": "COMPRA FORTE", "BUY": "COMPRA", "NEUTRAL": "NEUTRO", "SELL": "VENDA", "STRONG_SELL": "VENDA FORTE"}
+                    cor_rec = "green" if "BUY" in rec else "red" if "SELL" in rec else "orange"
+                    st.markdown(f"**Análise Técnica**")
+                    st.markdown(f"<h5 style='color:{cor_rec}; margin:0; padding:0;'>{rec_map.get(rec, rec)}</h5>", unsafe_allow_html=True)
+                else:
+                    st.markdown("**Análise Técnica**"); st.caption("Indisponível")
+                
+                st.markdown("<br>", unsafe_allow_html=True)
+                btn_cols = st.columns(2)
+                if btn_cols[0].button("Analisar", key=f"analise_wl_{ticker}", use_container_width=True):
+                    st.session_state.ticker_input_key = ticker
+                    iniciar_analise()
+                    st.session_state.sinalizar_analise_ativa = True
+                    st.toast(f"Análise de {ticker.replace('.SA', '')} pronta! Clique na aba 'Análise de Ativos' para ver.", icon="📊")
+                if btn_cols[1].button("Remover", key=f"remove_wl_{ticker}", use_container_width=True):
+                    remover_ticker_watchlist(email_usuario, ticker)
+
+            noticias_ticker = noticias_watchlist.get(ticker)
+            if noticias_ticker:
+                with st.expander("Ver Notícias Recentes"):
+                    for noticia in noticias_ticker:
+                        provider_time = noticia.get('providerPublishTime')
+                        data_pub = pd.to_datetime(provider_time, unit='s').strftime('%d/%m %H:%M') if provider_time else ""
+                        st.markdown(f"• <a href='{noticia['link']}' target='_blank'>{noticia['title']}</a> <small>({noticia.get('publisher', '')} - {data_pub})</small>", unsafe_allow_html=True)
+
+    st.markdown("""
+    <p style='text-align: center; font-size: 0.8em;'>
+        <a href='https://github.com/leandrovcorrea' target='_blank' style='color: blue; text-decoration: none; display: inline-flex; align-items: center;'>
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" style="margin-right: 5px;">
+                <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38C13.71 14.53 16 11.54 16 8c0-4.42-3.58-8-8-8"/>
+            </svg>
+            Criado por Leandrovcorrea
+        </a>
+    </p>
+    """, unsafe_allow_html=True)
 
 def pagina_dashboard():
     """Renderiza a página do dashboard com um resumo da carteira."""
@@ -2318,8 +3290,15 @@ def pagina_dashboard():
 
     st.subheader("Resumo da Carteira")
     with st.spinner("Carregando dados da carteira..."):
-        dados_carteira = calcular_dados_carteira(email_usuario)
-        verificar_e_enviar_alertas(email_usuario, dados_carteira) # Verifica alertas ao carregar o dashboard
+        # Para dashboard, usa a primeira carteira do usuário
+        user_id = st.session_state.usuario_logado['id']
+        carteiras = db_manager.get_user_carteiras(user_id)
+        if carteiras:
+            carteira_id = carteiras[0]['id']
+            dados_carteira = calcular_dados_carteira(carteira_id)
+            verificar_e_enviar_alertas(email_usuario, dados_carteira)
+        else:
+            dados_carteira = {"erro": "Carteira vazia"}
 
     if dados_carteira.get("erro") == "Carteira vazia":
         st.info("Sua carteira está vazia. Adicione uma transação na aba 'Minha Carteira' para ver o resumo aqui.")
@@ -2535,13 +3514,15 @@ def pagina_analise():
     
     with st.expander("⚙️ Configurações Avançadas (Opcional)", expanded=False):
         st.info("💡 Estes parâmetros são para usuários avançados. Os valores padrão funcionam bem para a maioria dos casos.")
-        c1, c2, c3 = st.columns(3)
+        c1, c2, c3, c4 = st.columns(4)
         with c1:
             st.number_input("Taxa de crescimento (Ações) (%)", min_value=-10.0, max_value=100.0, value=5.0, step=0.5, key="taxa_crescimento_input", help="Taxa de crescimento anual estimada (%) para o modelo 'Preço Justo de Graham'.")
         with c2:
             st.number_input("Rendimento Títulos (Y) (%)", min_value=0.1, max_value=20.0, value=4.5, step=0.1, key="bond_yield_input", help="Rendimento dos títulos do Tesouro Americano de 10 anos (usado no modelo de Graham).")
         with c3:
             st.number_input("DY Desejado para FIIs (%)", min_value=1.0, max_value=25.0, value=8.0, step=0.5, key="dy_desejado_input", help="Dividend Yield anual desejado para calcular o preço-teto de FIIs.")
+        with c4:
+            st.number_input("Preço de Compra (R$)", min_value=0.01, max_value=10000.0, value=50.0, step=0.01, key="preco_compra_yoc", help="Preço de compra original para calcular o Yield on Cost.")
 
     st.markdown("---")
     if st.session_state.get('input_error'):
@@ -2605,6 +3586,7 @@ def pagina_analise():
                 st.info("Este ativo foi identificado como um Fundo Imobiliário (FII). Modelos de valuation para ações (Graham) não serão aplicados.")
                 resultados.append(calcular_preco_teto_bazin(dados_acao))
                 resultados.append(calcular_preco_teto_fii(dados_acao, st.session_state.dy_desejado_input))
+                resultados.append(calcular_yield_on_cost(dados_acao, st.session_state.preco_compra_yoc))
             else: # É uma ação (ou outro tipo não FII)
                 lpa = dados_acao.get('trailingEps')
                 vpa = dados_acao.get('bookValue')
@@ -2624,10 +3606,50 @@ def pagina_analise():
                     resultados.append({"modelo": "Número de Graham", "erro": f"Pré-requisitos não atendidos: {', '.join(erros_graham_num)}."})
 
                 resultados.append(calcular_preco_teto_bazin(dados_acao))
+                resultados.append(calcular_yield_on_cost(dados_acao, st.session_state.preco_compra_yoc))
 
             exibir_resultados_comparativos(resultados)
             st.write("---")
             exibir_indicadores_chave(dados_acao)
+            st.write("---")
+
+            # --- NOVA SEÇÃO: SAÚDE FINANCEIRA E COMPARAÇÃO SETORIAL ---
+            st.subheader("⭐ Saúde Financeira e Comparação Setorial")
+            
+            col1, col2 = st.columns([1, 2])
+
+            with col1:
+                st.markdown("##### Score de Saúde Financeira")
+                saude = analise_saude_financeira(dados_acao)
+                
+                # Gauge Chart for Score
+                import plotly.graph_objects as go
+                fig_gauge = go.Figure(go.Indicator(
+                    mode = "gauge+number",
+                    value = saude['score'],
+                    domain = {'x': [0, 1], 'y': [0, 1]},
+                    title = {'text': saude['nivel'], 'font': {'size': 20}},
+                    gauge = {
+                        'axis': {'range': [None, 100], 'tickwidth': 1, 'tickcolor': "darkblue"},
+                        'bar': {'color': saude['cor']},
+                        'steps' : [{'range': [0, 50], 'color': "#FADBD8"}, {'range': [50, 100], 'color': "#D5F5E3"}],
+                    }))
+                fig_gauge.update_layout(height=250, margin=dict(l=20, r=20, t=40, b=20))
+                st.plotly_chart(fig_gauge, use_container_width=True)
+
+                with st.expander("Ver justificativas do score"):
+                    for just in saude['justificativas']: st.markdown(f"- {just}")
+
+            with col2:
+                st.markdown("##### Comparativo com Concorrentes")
+                df_comparativo, erro_comp = obter_comparacao_setor(dados_acao['symbol'], dados_acao.get('sector'))
+                if erro_comp: st.info(erro_comp)
+                elif not df_comparativo.empty:
+                    def highlight_ticker(s):
+                        is_main = s.index == dados_acao['symbol'].replace('.SA', '')
+                        return ['background-color: #dbeafe' if v else '' for v in is_main]
+                    st.dataframe(df_comparativo.style.apply(highlight_ticker, axis=0), use_container_width=True)
+                else: st.info("Não foi possível gerar a tabela comparativa.")
             st.write("---")
 
             if 'historico' not in st.session_state: st.session_state.historico = []
@@ -2666,6 +3688,24 @@ def pagina_analise():
                 if st.button(f"📊 {fii}", key=f"sugest_fii_{fii}"):
                     st.session_state.ticker_analisado = f"{fii}.SA"
                     st.rerun()
+        
+        st.markdown("---")
+        st.markdown("### 📈 Yield on Cost (YoC)")
+        st.info("💡 O Yield on Cost mostra quanto você está recebendo de dividendos hoje baseado no preço que pagou originalmente. É uma métrica importante para acompanhar o crescimento dos dividendos ao longo do tempo.")
+        
+        col1, col2 = st.columns(2)
+        with col1:
+            st.markdown("**Como funciona:**")
+            st.markdown("• YoC = (Dividendo Anual Atual ÷ Preço de Compra Original) × 100")
+            st.markdown("• Mostra o rendimento real do seu investimento original")
+            st.markdown("• Útil para acompanhar empresas que aumentam dividendos")
+        
+        with col2:
+            st.markdown("**Exemplo prático:**")
+            st.markdown("• Você comprou ITUB4 por R$ 25,00")
+            st.markdown("• Hoje paga R$ 2,00 de dividendo anual")
+            st.markdown("• Seu YoC = (2,00 ÷ 25,00) × 100 = 8,0%")
+            st.markdown("• Mesmo que o preço atual seja R$ 30,00")
     st.markdown("""
     <p style='text-align: center; font-size: 0.8em;'>
         <a href='https://github.com/leandrovcorrea' target='_blank' style='color: blue; text-decoration: none; display: inline-flex; align-items: center;'>
@@ -2696,139 +3736,6 @@ def carregar_alocacao_ideal_usuario(email_usuario):
     except pd.errors.EmptyDataError:
         # Ocorre se o arquivo CSV existir mas estiver completamente vazio
         return pd.DataFrame(columns=['ticker', 'percentual_alvo'])
-
-def _gerar_analise_inteligente_carteira(posicao_atual_df, dados_carteira):
-    """Gera análise inteligente completa da carteira."""
-    try:
-        analise = {
-            'score_geral': 0,
-            'nivel_risco': 'Médio',
-            'diversificacao': 'Média',
-            'recomendacoes': [],
-            'pontos_fortes': [],
-            'pontos_atencao': []
-        }
-        
-        scores_individuais = []
-        setores = {}
-        total_dy = 0
-        ativos_com_dy = 0
-        pe_ratios = []
-        
-        # Analisa cada ativo
-        for _, row in posicao_atual_df.iterrows():
-            ticker = row['ticker']
-            peso = (row['Valor Atual'] / dados_carteira['valor_atual_total']) * 100
-            
-            try:
-                info = yf.Ticker(ticker).info
-                score_ativo = 50  # Score base
-                
-                # Análise P/L
-                pe = info.get('trailingPE')
-                if pe and pe > 0:
-                    pe_ratios.append(pe)
-                    if pe < 15: score_ativo += 15
-                    elif pe < 25: score_ativo += 5
-                    elif pe > 40: score_ativo -= 10
-                
-                # Análise ROE
-                roe = info.get('returnOnEquity')
-                if roe and roe > 0.15: score_ativo += 10
-                elif roe and roe < 0.05: score_ativo -= 10
-                
-                # Análise Dividend Yield
-                dy = info.get('dividendYield')
-                if dy and dy > 0:
-                    total_dy += dy * peso
-                    ativos_com_dy += 1
-                    if dy > 0.05: score_ativo += 10
-                
-                # Análise setorial
-                sector = info.get('sector', 'Outros')
-                setores[sector] = setores.get(sector, 0) + peso
-                
-                scores_individuais.append(score_ativo)
-                
-            except:
-                scores_individuais.append(50)
-        
-        # Calcula score geral
-        if scores_individuais:
-            analise['score_geral'] = sum(scores_individuais) / len(scores_individuais)
-        
-        # Avalia diversificação
-        num_ativos = len(posicao_atual_df)
-        num_setores = len(setores)
-        concentracao_max = max(setores.values()) if setores else 100
-        
-        if num_ativos >= 8 and num_setores >= 4 and concentracao_max < 40:
-            analise['diversificacao'] = 'Boa'
-        elif num_ativos >= 5 and num_setores >= 3 and concentracao_max < 60:
-            analise['diversificacao'] = 'Média'
-        else:
-            analise['diversificacao'] = 'Baixa'
-        
-        # Avalia risco
-        pe_medio = sum(pe_ratios) / len(pe_ratios) if pe_ratios else 20
-        if pe_medio > 30 or concentracao_max > 70:
-            analise['nivel_risco'] = 'Alto'
-        elif pe_medio < 15 and concentracao_max < 40:
-            analise['nivel_risco'] = 'Baixo'
-        
-        # Gera recomendações
-        if num_ativos < 5:
-            analise['recomendacoes'].append("Considere diversificar mais sua carteira (mínimo 5-8 ativos)")
-        
-        if concentracao_max > 50:
-            analise['recomendacoes'].append(f"Reduza a concentração em um único setor ({concentracao_max:.1f}%)")
-        
-        if total_dy / 100 < 0.03:
-            analise['recomendacoes'].append("Considere adicionar ativos com maior Dividend Yield")
-        
-        if pe_medio > 25:
-            analise['recomendacoes'].append("Alguns ativos podem estar caros (P/L alto)")
-        
-        # Pontos fortes
-        if analise['score_geral'] > 70:
-            analise['pontos_fortes'].append("Carteira com bons fundamentos gerais")
-        
-        if analise['diversificacao'] == 'Boa':
-            analise['pontos_fortes'].append("Boa diversificação setorial")
-        
-        if total_dy / 100 > 0.05:
-            analise['pontos_fortes'].append("Boa geração de dividendos")
-        
-        # Pontos de atenção
-        if analise['score_geral'] < 50:
-            analise['pontos_atencao'].append("Score geral da carteira abaixo da média")
-        
-        if analise['nivel_risco'] == 'Alto':
-            analise['pontos_atencao'].append("Nível de risco elevado")
-        
-        if num_ativos < 5:
-            analise['pontos_atencao'].append("Carteira pouco diversificada")
-        
-        if concentracao_max > 50:
-            analise['pontos_atencao'].append(f"Alta concentração em um setor ({concentracao_max:.1f}%)")
-        
-        if pe_medio > 25:
-            analise['pontos_atencao'].append(f"P/L médio elevado ({pe_medio:.1f}x)")
-        
-        if total_dy / 100 < 0.03:
-            analise['pontos_atencao'].append("Baixo rendimento em dividendos")
-        
-        if num_setores < 3:
-            analise['pontos_atencao'].append("Poucos setores representados na carteira")
-        
-        # Adiciona pelo menos um ponto de atenção se não houver nenhum
-        if not analise['pontos_atencao']:
-            analise['pontos_atencao'].append("Continue monitorando a performance da carteira")
-        
-        return analise
-        
-    except Exception:
-        return None
 
 @st.cache_data(ttl=86400)
 def _carregar_dados_statusinvest():
@@ -2988,169 +3895,20 @@ def _calcular_distribuicao_automatica(posicao_atual_df, dados_carteira):
         return distribuicao
 
 def _calcular_distribuicao_ia(posicao_atual_df):
-    """Calcula distribuição inteligente baseada nos dados das planilhas Status Invest com ML."""
+    """Calcula distribuição inteligente usando módulo IA melhorado"""
     try:
-        # ==================================================================
-        # CAMADA DE SEGURANÇA: LISTA DE EMPRESAS DE ALTO RISCO (RJ, etc.)
-        # Qualquer ativo nesta lista será automaticamente EXCLUÍDO das recomendações de compra.
-        # ==================================================================
-        BLACKLIST_RJ = {
-            'AMER3.SA',  # Americanas (Recuperação Judicial)
-            'OIBR3.SA',  # Oi (Recuperação Judicial)
-            'OIBR4.SA',  # Oi (Recuperação Judicial)
-            'LIGT3.SA',  # Light (Recuperação Judicial)
-            'GOLL4.SA',  # Gol (Chapter 11 nos EUA)
-            'CVCB3.SA',  # CVC (Alto endividamento, risco elevado)
-            'PDGR3.SA',  # PDG Realty (Recuperação Judicial)
-            'SMLS3.SA',  # Smiles (Histórico problemático, incorporada)
-            'IRBR3.SA',  # IRB Brasil (Histórico de fraude, reestruturação)
-            'GFSA3.SA',  # Gafisa (Risco elevado)
-            'CRDE3.SA',  # CRDE (Recuperação Judicial)
-            'AZUL4.SA',  # Azul (Alto endividamento)
-            'TCSA3.SA',  # Tecnisa (Risco elevado)
-            'HBOR3.SA',  # Helbor (Risco elevado)
-        }
-
-        df_status = _carregar_dados_statusinvest()
-        if df_status.empty:
-            st.warning("Nenhuma planilha Status Invest encontrada. A análise de IA será limitada.")
-            return None
-
-        st.info(f"Carregados {len(df_status)} ativos das planilhas para análise de IA.")
-
-        scores = {}
-
-        for _, row in posicao_atual_df.iterrows():
-            ticker = row['ticker']
-            score = 50  # Score base
-            eliminar = False
-
-            # --- CAMADA 1: BLACKLIST (ELIMINAÇÃO IMEDIATA) ---
-            if ticker in BLACKLIST_RJ:
-                eliminar = True
-                st.warning(f"IA: {ticker} está na lista de exclusão e não será recomendado para compra.")
-
-            # --- CAMADA 2: VERIFICAÇÃO NA PLANILHA (REFORÇO) ---
-            if not eliminar and ticker in df_status.index:
-                dados = df_status.loc[ticker]
-                colunas_rj = ['RECUPERACAO JUDICIAL', 'RECUPERAÇÃO JUDICIAL', 'SITUACAO', 'SITUAÇÃO']
-                for col in colunas_rj:
-                    if col in dados and pd.notna(dados[col]):
-                        if 'RECUPERACAO' in str(dados[col]).upper() or 'JUDICIAL' in str(dados[col]).upper():
-                            eliminar = True
-                            st.warning(f"IA: {ticker} identificado como 'Em Recuperação Judicial' pela planilha e não será recomendado.")
-                            break
-
-            # --- CAMADA 3: VERIFICAÇÃO DE INDICADORES CRÍTICOS (REFORÇO) ---
-            if not eliminar and ticker in df_status.index:
-                dados = df_status.loc[ticker]
-                roe = dados.get('ROE')
-                if pd.notna(roe):
-                    try:
-                        roe_val = float(str(roe).replace('%', '').replace(',', '.')) / 100 if roe != '-' else None
-                        if roe_val and roe_val < -0.5:
-                            eliminar = True
-                            st.warning(f"IA: {ticker} com ROE extremamente negativo ({roe_val:.1%}) e não será recomendado.")
-                    except: pass
-
-                pl = dados.get('P/L')
-                if pd.notna(pl):
-                    try:
-                        pl_val = float(str(pl).replace(',', '.')) if pl != '-' else None
-                        if pl_val and (pl_val < 0 or pl_val > 500):
-                            eliminar = True
-                            st.warning(f"IA: {ticker} com P/L inválido ({pl_val}) e não será recomendado.")
-                    except: pass
-
-            if eliminar:
-                scores[ticker] = 0.001  # Pontuação praticamente nula para ser filtrado
-                continue
-
-            # --- LÓGICA DE PONTUAÇÃO PARA ATIVOS VÁLIDOS COM ML ---
-            if ticker in df_status.index:
-                dados = df_status.loc[ticker]
-                tipo = dados.get('tipo', 'acao')
-                pl = dados.get('P/L')
-                if pd.notna(pl):
-                    try:
-                        pl = float(str(pl).replace(',', '.')) if pl != '-' else None
-                        if pl and pl > 0:
-                            if pl < 8: score += 25
-                            elif pl < 15: score += 15
-                            elif pl > 30: score -= 20
-                    except: pass
-                roe = dados.get('ROE')
-                if pd.notna(roe):
-                    if isinstance(roe, str):
-                        try: roe = float(roe.replace('%', '').replace(',', '.')) / 100
-                        except: roe = None
-                    if roe and roe > 0.20: score += 20
-                    elif roe and roe > 0.15: score += 10
-                    elif roe and roe < 0.05: score -= 15
-                dy = dados.get('DY')
-                if pd.notna(dy):
-                    if isinstance(dy, str):
-                        try: dy = float(dy.replace('%', '').replace(',', '.')) / 100
-                        except: dy = None
-                    if tipo in ['fii', 'reit']:
-                        if dy and dy > 0.10: score += 25
-                        elif dy and dy > 0.08: score += 15
-                        elif dy and dy < 0.06: score -= 20
-                    else:
-                        if dy and dy > 0.08: score += 15
-                        elif dy and dy > 0.05: score += 10
-            
-            # --- APLICAÇÃO DE PENALIDADE BASEADA EM ML ---
-            if ML_AVAILABLE:
-                try:
-                    ml_penalty = ml_calculator.calculate_ml_penalty(ticker)
-                    penalty_factor = 1 - ml_penalty  # Converte penalidade em fator multiplicativo
-                    score = score * penalty_factor
-                    st.info(f"ML Penalty para {ticker}: {ml_penalty:.2%} (Score ajustado: {score:.1f})")
-                except Exception as e:
-                    st.warning(f"Erro ao calcular penalidade ML para {ticker}: {e}")
-            else:
-                st.info(f"ML não disponível para {ticker} - usando score original: {score:.1f}")
-            
-            scores[ticker] = max(1, score) # Garante score mínimo de 1 para ativos válidos
-
-        # --- CÁLCULO DA DISTRIBUIÇÃO ---
-        # Filtra apenas os ativos que passaram pelas camadas de segurança
-        scores_validos = {k: v for k, v in scores.items() if v > 1}
-
-        if not scores_validos:
-            st.error("Nenhum ativo elegível para redistribuição após os filtros de segurança.")
-            return {ticker: 0.0 for ticker in posicao_atual_df['ticker']}
-
-        total_score_valido = sum(scores_validos.values())
-        distribuicao = {}
-
-        # Calcula o percentual para os ativos válidos
-        for ticker, score in scores_validos.items():
-            distribuicao[ticker] = (score / total_score_valido) * 100
-
-        # Adiciona os ativos eliminados com 0%
-        for ticker in scores:
-            if ticker not in distribuicao:
-                distribuicao[ticker] = 0.0
-
-        # Normaliza para somar exatamente 100% (apenas nos válidos)
-        soma_atual = sum(distribuicao.values())
-        if abs(soma_atual - 100.0) > 0.1:
-            fator_correcao = 100.0 / soma_atual
-            for ticker in distribuicao:
-                distribuicao[ticker] = distribuicao[ticker] * fator_correcao
-
-        # Arredondamento final e ajuste para garantir 100%
-        distribuicao_final = {ticker: round(p, 1) for ticker, p in distribuicao.items()}
-        soma_arredondada = sum(distribuicao_final.values())
-        if soma_arredondada != 100.0 and scores_validos:
-            maior_ticker = max(scores_validos, key=scores_validos.get)
-            distribuicao_final[maior_ticker] += 100.0 - soma_arredondada
-            distribuicao_final[maior_ticker] = round(distribuicao_final[maior_ticker], 1)
-
-        return distribuicao_final
-
+        from ia_redistribuicao import calcular_distribuicao_ia_melhorada
+        from performance_monitor import performance_monitor
+        
+        performance_monitor.start_analysis()
+        resultado = calcular_distribuicao_ia_melhorada(posicao_atual_df, ml_calculator if ML_AVAILABLE else None)
+        performance_monitor.finish_analysis()
+        performance_monitor.show_performance_summary()
+        
+        return resultado
+    except ImportError:
+        st.error("Módulo IA não disponível. Usando distribuição básica.")
+        return _calcular_distribuicao_automatica(posicao_atual_df, {'valor_atual_total': posicao_atual_df['Valor Atual'].sum()})
     except Exception as e:
         st.error(f"Erro na distribuição por IA: {e}")
         return None
@@ -3549,256 +4307,464 @@ def salvar_alocacao_ideal_usuario(email_usuario, df_alocacao):
     df_final.to_csv(ALOCACAO_FILE, index=False, columns=expected_cols)
     st.toast("Alocação ideal salva com sucesso!", icon="🎯")
     st.rerun()
+# --- Funções Avançadas de Distribuição de Aporte ---
+HISTORICO_APORTES_FILE = "historico_aportes.csv"
 
-def pagina_watchlist():
-    """Renderiza a página da watchlist do usuário."""
-    st.header("👁️ Minha Watchlist")
-    email_usuario = st.session_state.usuario_logado['email']
-
-    with st.form("form_add_watchlist", clear_on_submit=True):
-        ticker_input = st.text_input("🔍 Adicionar ação para acompanhar:", placeholder="MGLU3, WEGE3, TSLA...", help="💡 Digite o código da ação que você quer monitorar").upper()
-        if st.form_submit_button("Adicionar", use_container_width=True):
-            if ticker_input:
-                ticker_final = ticker_input
-                if '.' not in ticker_final and any(char.isdigit() for char in ticker_final):
-                    ticker_final = f"{ticker_final}.SA"
-                
-                with st.spinner(f"Validando {ticker_final}..."):
-                    dados_validacao = obter_dados_acao(ticker_final)
-                
-                if "erro" in dados_validacao:
-                    st.error(f"Ticker '{ticker_final}' inválido: {dados_validacao['erro']}")
-                else:
-                    adicionar_ticker_watchlist(email_usuario, ticker_final)
-    
-    st.markdown("---")
-    watchlist = carregar_watchlist_usuario(email_usuario)
-
-    if not watchlist:
-        st.info("Sua watchlist está vazia. Adicione um ticker acima.")
-        return
-
+def salvar_aporte_historico(email_usuario, valor_total, distribuicao_dict, tipo="Manual"):
+    """Salva aporte no histórico, garantindo a coluna 'tipo'."""
     try:
-        with st.spinner("Atualizando dados da watchlist..."):
-            if not watchlist:
-                dados_precos_raw = pd.DataFrame()
-            else:
-                tickers_string = " ".join(watchlist)
-                dados_precos_raw = yf.download(tickers=tickers_string, period='2d', progress=False, group_by='ticker')
+        # Define as colunas esperadas, incluindo 'tipo'
+        colunas = ['email_usuario', 'data', 'valor', 'tipo', 'distribuicao']
+
+        if not os.path.exists(HISTORICO_APORTES_FILE):
+            # Cria um novo DataFrame com as colunas corretas se o arquivo não existir
+            df = pd.DataFrame(columns=colunas)
+        else:
+            # Carrega o arquivo existente
+            df = pd.read_csv(HISTORICO_APORTES_FILE)
+            # Garante que a coluna 'tipo' exista no DataFrame carregado para evitar erros de concatenação
+            if 'tipo' not in df.columns:
+                df['tipo'] = "N/A" # Adiciona um valor padrão para dados antigos
+
+        # Cria o DataFrame para o novo aporte com tipos explícitos
+        novo_aporte = pd.DataFrame({
+            'email_usuario': [email_usuario],
+            'data': [datetime.now().strftime('%Y-%m-%d %H:%M:%S')],
+            'valor': [float(valor_total)],
+            'tipo': [tipo],
+            'distribuicao': [str(distribuicao_dict)]
+        })
+
+        # Concatena o DataFrame existente com o novo aporte
+        df = pd.concat([df, novo_aporte], ignore_index=True)
+        
+        # Converte explicitamente os tipos de dados para evitar downcasting
+        if 'valor' in df.columns:
+            df['valor'] = df['valor'].astype(float)
+
+        # Salva o arquivo CSV com a estrutura correta
+        df.to_csv(HISTORICO_APORTES_FILE, index=False)
+        return True
     except Exception as e:
-        st.error(f"Ocorreu um erro ao buscar os dados da watchlist: {e}")
-        dados_precos_raw = pd.DataFrame()
+        st.error(f"Erro ao salvar histórico de aporte: {e}")
+        return False
 
-    st.subheader("Ativos Acompanhados")
-    
-    for ticker in sorted(watchlist):
-        info_ticker = obter_info_empresa(ticker)
-        nome_empresa = info_ticker.get('longName', ticker.replace('.SA', ''))
+def _calcular_scores_ativos(posicao_atual_df, alocacao_ideal_df, dados_carteira):
+    """Função auxiliar para calcular os scores de cada ativo."""
+    scores = {}
+    valor_total_carteira = dados_carteira['valor_atual_total']
 
-        preco_atual, variacao = None, None
-        try:
-            if ticker in dados_precos_raw.columns:
-                dados_ticker = dados_precos_raw[ticker]
-                if not dados_ticker.empty and len(dados_ticker['Close'].dropna()) >= 2:
-                    preco_atual = dados_ticker['Close'].dropna().iloc[-1]
-                    preco_anterior = dados_ticker['Close'].dropna().iloc[-2]
-                    variacao = ((preco_atual - preco_anterior) / preco_anterior) * 100
-        except (KeyError, IndexError):
-            pass
+    for _, row in posicao_atual_df.iterrows():
+        ticker = row['ticker']
+        info = obter_dados_acao(ticker)
+        if "erro" in info: continue
 
-        cols = st.columns([4, 2, 1, 1])
-        cols[0].markdown(f"**{nome_empresa}**<br><small>{ticker.replace('.SA', '')}</small>", unsafe_allow_html=True)
-        
-        if preco_atual is not None and variacao is not None:
-            cols[1].metric(label="Preço Atual", value=formatar_real(preco_atual), delta=f"{variacao:+.2f}%", label_visibility="collapsed")
+        # Score de Rebalanceamento
+        aloc_ideal_row = alocacao_ideal_df[alocacao_ideal_df['ticker'] == ticker]
+        percentual_ideal = aloc_ideal_row.iloc[0]['percentual_alvo'] if not aloc_ideal_row.empty else 0
+        percentual_atual = (row['Valor Atual'] / valor_total_carteira) * 100 if valor_total_carteira > 0 else 0
+        desbalanceamento = percentual_ideal - percentual_atual
+        score_rebal = max(0, desbalanceamento) # Apenas considera se precisa de mais aporte
+
+        # Score de Valor (P/L)
+        pe = info.get('trailingPE')
+        score_valor = 0
+        if pe and 0 < pe < 40:
+            score_valor = 1 / pe # Inverso do P/L, menor é melhor
+
+        # Score de Qualidade (ROE)
+        roe = info.get('returnOnEquity')
+        score_qualidade = max(0, roe) if roe else 0
+
+        # Score de Renda (DY)
+        dy = info.get('dividendYield')
+        score_renda = max(0, dy) if dy else 0
+
+        scores[ticker] = {
+            'rebalanceamento': score_rebal,
+            'valor': score_valor,
+            'qualidade': score_qualidade,
+            'renda': score_renda,
+            'desbalanceamento_raw': desbalanceamento
+        }
+    return scores
+
+def _normalizar_scores(scores):
+    """Normaliza os scores para uma escala de 0 a 100."""
+    if not scores: return {}
+    df_scores = pd.DataFrame.from_dict(scores, orient='index')
+    df_normalizado = pd.DataFrame(index=df_scores.index)
+
+    for col in df_scores.columns:
+        if col == 'desbalanceamento_raw': continue
+        min_val, max_val = df_scores[col].min(), df_scores[col].max()
+        if max_val > min_val:
+            df_normalizado[col] = 100 * (df_scores[col] - min_val) / (max_val - min_val)
         else:
-            cols[1].metric(label="Preço Atual", value="N/A", delta="", label_visibility="collapsed")
+            df_normalizado[col] = 50 # Valor neutro se todos forem iguais
 
-        if cols[2].button("Analisar", key=f"analise_wl_{ticker}", use_container_width=True):
-            st.session_state.ticker_input_key = ticker
-            iniciar_analise()
-            st.session_state.sinalizar_analise_ativa = True  # Sinaliza que o usuário quer ir para a aba de análise
-            st.toast(f"Análise de {ticker.replace('.SA', '')} pronta! Clique na aba 'Análise de Ativos' para ver.", icon="📊")
+    return df_normalizado.to_dict('index')
 
-        if cols[3].button("Remover", key=f"remove_wl_{ticker}", use_container_width=True):
-            remover_ticker_watchlist(email_usuario, ticker)
-            
-        st.markdown("<hr style='margin-top:0.5rem; margin-bottom:0.5rem;'>", unsafe_allow_html=True)
+def calcular_distribuicao_aporte_inteligente(valor_aporte, posicao_atual_df, alocacao_ideal_df, dados_carteira, pesos_estrategia, valor_minimo=100):
+    """Calcula distribuição inteligente de aporte com base em scores e estratégia do usuário."""
+    if valor_aporte <= 0 or alocacao_ideal_df.empty:
+        return None
 
-    st.markdown("---")
-    st.header("Notícias Recentes da Watchlist")
-    
-    if watchlist:
-        with st.spinner("Buscando notícias da watchlist..."):
-            noticias_watchlist = obter_noticias_ativos(watchlist)
-        
-        if not noticias_watchlist:
-            st.info("Nenhuma notícia recente encontrada para os ativos da sua watchlist.")
-        else:
-            for ticker, lista_noticias in noticias_watchlist.items():
-                st.subheader(f"Notícias para {ticker.replace('.SA', '')}")
-                
-                # Filtra notícias para garantir que tenham título e link, evitando entradas vazias.
-                noticias_validas = [n for n in lista_noticias if n.get('title') and n.get('link')]
+    # 1. Calcular scores brutos para cada ativo
+    scores_brutos = _calcular_scores_ativos(posicao_atual_df, alocacao_ideal_df, dados_carteira)
+    if not scores_brutos:
+        return {'erro': "Não foi possível obter dados para os ativos da carteira."}
 
-                if not noticias_validas:
-                    st.write("Nenhuma notícia com título e link foi encontrada para este ativo.")
-                    continue
+    # 2. Normalizar scores para escala 0-100
+    scores_normalizados = _normalizar_scores(scores_brutos)
 
-                for noticia in noticias_validas:
-                    provider_time = noticia.get('providerPublishTime')
-                    data_publicacao = pd.to_datetime(provider_time, unit='s').strftime('%d/%m/%Y %H:%M') if provider_time else "Data Indisponível"
-                    publisher = noticia.get('publisher', 'Fonte Indisponível')
-                    st.markdown(f"**<a href='{noticia['link']}' target='_blank' style='text-decoration: none; color: inherit;'>{noticia['title']}</a>**", unsafe_allow_html=True)
-                    st.caption(f"Fonte: {publisher} | Publicado em: {data_publicacao}")
-    else:
-        st.info("Adicione ativos à sua watchlist para ver notícias relacionadas.")
-    st.markdown("""
-    <p style='text-align: center; font-size: 0.8em;'>
-        <a href='https://github.com/leandrovcorrea' target='_blank' style='color: blue; text-decoration: none; display: inline-flex; align-items: center;'>
-            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" style="margin-right: 5px;">
-                <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38C13.71 14.53 16 11.54 16 8c0-4.42-3.58-8-8-8"/>
-            </svg>
-            Criado por Leandrovcorrea
-        </a>
-    </p>
-    """, unsafe_allow_html=True)
+    # 3. Calcular score final ponderado e filtrar ativos que não precisam de aporte
+    scores_finais = {}
+    for ticker, s_norm in scores_normalizados.items():
+        if scores_brutos[ticker]['rebalanceamento'] > 0: # Apenas considera ativos que precisam de aporte
+            score_final = (
+                s_norm.get('rebalanceamento', 0) * pesos_estrategia['rebalanceamento'] +
+                s_norm.get('valor', 0) * pesos_estrategia['valor'] +
+                s_norm.get('qualidade', 0) * pesos_estrategia['qualidade'] +
+                s_norm.get('renda', 0) * pesos_estrategia['renda']
+            )
+            scores_finais[ticker] = score_final
+
+    # 4. Distribuir aporte proporcionalmente aos scores
+    total_score = sum(scores_finais.values())
+    if total_score == 0:
+        return {'distribuicao': [], 'valor_total': 0, 'num_ativos': 0, 'valor_nao_utilizado': valor_aporte, 'impacto_rebalanceamento': 0}
+
+    distribuicao = []
+    valor_distribuido_total = 0
+    for ticker, score in sorted(scores_finais.items(), key=lambda item: item[1], reverse=True):
+        proporcao = score / total_score
+        valor_alocar_ideal = valor_aporte * proporcao
+
+        preco_atual = posicao_atual_df.loc[posicao_atual_df['ticker'] == ticker, 'Preço Atual'].iloc[0]
+        if pd.notna(preco_atual) and preco_atual > 0:
+            qtd_acoes = int(valor_alocar_ideal / preco_atual)
+            valor_real = qtd_acoes * preco_atual
+
+            if valor_real >= valor_minimo:
+                desbalanceamento = scores_brutos[ticker]['desbalanceamento_raw']
+                prioridade = "Alta" if desbalanceamento > 5 else "Média" if desbalanceamento > 0 else "Baixa"
+                distribuicao.append({
+                    "Ativo": ticker.replace('.SA', ''), "Valor (R$)": formatar_real(valor_real), "Valor Numérico": valor_real,
+                    "Preço Atual (R$)": formatar_real(preco_atual), "Preço Numérico": preco_atual, "Quantidade": f"{qtd_acoes} ações",
+                    "Quantidade Numérica": qtd_acoes, "Desbalanceamento": f"{desbalanceamento:+.1f}%", "Prioridade": prioridade
+                })
+                valor_distribuido_total += valor_real
+
+    return {'distribuicao': distribuicao, 'valor_total': valor_distribuido_total, 'num_ativos': len(distribuicao),
+            'valor_nao_utilizado': valor_aporte - valor_distribuido_total, 'impacto_rebalanceamento': (valor_distribuido_total / dados_carteira['valor_atual_total'] * 100) if dados_carteira['valor_atual_total'] > 0 else 0}
+
+def carregar_historico_aportes(email_usuario):
+    """Carrega histórico de aportes do usuário."""
+    try:
+        if not os.path.exists(HISTORICO_APORTES_FILE):
+            return pd.DataFrame()
+        df = pd.read_csv(HISTORICO_APORTES_FILE)
+        if df.empty:
+            return pd.DataFrame()
+        return df[df['email_usuario'] == email_usuario].copy()
+    except Exception as e:
+        return pd.DataFrame()
 
 
-def exibir_tabela_acoes():
-    ativos = ['ITUB4', 'BBDC4', 'SBSP3', 'B3SA3', 'ITSA4', 'WEGE3', 'BBAS3', 'ABEV3', 'BPAC11', 'ITUB4', 'PRIO3', 'BBDC4', 'BBSE3', 'TOTS3', 'SBSP3', 'BBDC3', 'B3SA3', 'CMIG4', 'ITSA4', 'WEGE3', 'TIMS3', 'BBAS3', 'ABEV3', 'BPAC11', 'ITUB3', 'EGIE3', 'ISAE4', 'PRIO3', 'CMIN3', 'CPFE3', 'SAPR11', 'CXSE3', 'CYRE3', 'BBSE3', 'TOTS3', 'BBDC3', 'CMIG4', 'POMO4', 'CSMG3', 'DIRR3', 'TIMS3', 'ITUB3', 'CURY3', 'EGIE3', 'ODPV3', 'UNIP6', 'ISAE4', 'FRAS3', 'CMIN3', 'CPFE3', 'CXSE3', 'SAPR11', 'INTB3', 'CYRE3', 'ABCB4', 'LEVE3', 'SAPR4']
-    pesos = [15.87, 6.89, 6.38, 5.79, 5.17, 5.09, 4.97, 4.75, 4.46, 4.36, 2.63, 1.89, 1.84, 1.80, 1.76, 1.71, 1.60, 1.55, 1.42, 1.40, 1.38, 1.37, 1.31, 1.23, 1.18, 0.90, 0.75, 0.72, 0.65, 0.62, 0.61, 0.61, 0.53, 0.51, 0.50, 0.47, 0.43, 0.42, 0.42, 0.38, 0.38, 0.33, 0.32, 0.25, 0.24, 0.24, 0.21, 0.20, 0.18, 0.17, 0.17, 0.17, 0.15, 0.15, 0.13, 0.13, 0.12, 0.12, 0.12, 0.11, 0.09, 0.07, 0.07, 0.06, 0.04, 0.04, 0.04, 0.03]
-    categorias = ['Ações'] * len(ativos)
-    data = {
-        'CATEGORIA': categorias,
-        'ATIVO': ativos,
-        'PESO (%)': pesos
-    }
-    df = pd.DataFrame(data)
-    st.dataframe(df, use_container_width=True, hide_index=True)
 
 # --- Funções de Backtesting ---
-def run_ma_crossover_backtest(ticker, start_date, end_date, short_ma_period, long_ma_period, initial_capital):
-    """
-    Executa um backtest de uma estratégia de Média Móvel Crossover.
-    Compra quando a MA curta cruza acima da MA longa.
-    Vende quando a MA curta cruza abaixo da MA longa.
-    """
-    try:
-        data = yf.download(ticker, start=start_date, end=end_date, progress=False)
-        if data.empty:
-            return {"error": "Não foi possível obter dados históricos para o ticker e período selecionados."}
-
-        df = pd.DataFrame(data['Close'])
-        df.columns = ['Close']
-
-        # Calculate Moving Averages
-        df['SMA_Short'] = df['Close'].rolling(window=short_ma_period).mean()
-        df['SMA_Long'] = df['Close'].rolling(window=long_ma_period).mean()
-
-        # Drop NaN values created by rolling window
-        df.dropna(inplace=True)
-
-        if df.empty:
-            return {"error": "Dados insuficientes para calcular as médias móveis para o período selecionado. Tente um período maior ou tickers com mais histórico."}
-
-        # Generate Signals
-        df['Signal'] = 0 # 0: Hold, 1: Buy, -1: Sell
-        
-        # When short MA crosses above long MA, generate a buy signal
-        df.loc[df['SMA_Short'] > df['SMA_Long'], 'Signal'] = 1
-        # When short MA crosses below long MA, generate a sell signal
-        df.loc[df['SMA_Short'] < df['SMA_Long'], 'Signal'] = -1
-
-        # Determine position based on signals (state machine)
-        df['Position'] = 0 # 0: Out of position, 1: In position
-        
-        # Use .loc for safe assignment within the loop
-        for i in range(1, len(df)):
-            if df['Signal'].iloc[i] == 1 and df['Position'].iloc[i-1] == 0: # Buy signal and not in position
-                df.loc[df.index[i], 'Position'] = 1
-            elif df['Signal'].iloc[i] == -1 and df['Position'].iloc[i-1] == 1: # Sell signal and in position
-                df.loc[df.index[i], 'Position'] = 0
-            else: # Hold previous position
-                df.loc[df.index[i], 'Position'] = df['Position'].iloc[i-1]
-
-        # Identify actual trades (when position changes)
-        df['Trade'] = df['Position'].diff()
-
-        # Simulate Trades
-        portfolio_value_history = [initial_capital]
-        shares_held = 0
-        cash = initial_capital
-        trades_executed = []
-        buy_dates = []
-        sell_dates = []
-
-        for i in range(len(df)):
-            current_price = df['Close'].iloc[i]
-            date = df.index[i]
-            trade_signal = df['Trade'].iloc[i]
-
-            if trade_signal == 1: # Buy
-                if cash > 0:
-                    shares_to_buy = math.floor(cash / current_price)
-                    if shares_to_buy > 0:
-                        shares_held += shares_to_buy
-                        cash -= shares_to_buy * current_price
-                        trades_executed.append({'Date': date, 'Type': 'Buy', 'Price': current_price, 'Shares': shares_to_buy})
-                        buy_dates.append(date)
-            elif trade_signal == -1: # Sell
-                if shares_held > 0:
-                    cash += shares_held * current_price
-                    trades_executed.append({'Date': date, 'Type': 'Sell', 'Price': current_price, 'Shares': shares_held})
-                    shares_held = 0
-                    sell_dates.append(date)
-
-            current_portfolio_value = cash + (shares_held * current_price)
-            portfolio_value_history.append(current_portfolio_value)
-
-        # If still holding shares at the end, sell them (liquidate)
-        if shares_held > 0:
-            cash += shares_held * df['Close'].iloc[-1]
-            trades_executed.append({'Date': df.index[-1], 'Type': 'Sell (Liquidation)', 'Price': df['Close'].iloc[-1], 'Shares': shares_held})
-            shares_held = 0
-            sell_dates.append(df.index[-1]) # Add last sell date
-
-        final_portfolio_value = cash
-        total_return = ((final_portfolio_value - initial_capital) / initial_capital) * 100 if initial_capital > 0 else 0
-
-        portfolio_df = pd.DataFrame({'Portfolio Value': portfolio_value_history[1:]}, index=df.index)
-
-        return {
-            "df": df,
-            "portfolio_df": portfolio_df,
-            "trades_executed": trades_executed,
-            "initial_capital": initial_capital,
-            "final_portfolio_value": final_portfolio_value,
-            "total_return": total_return,
-            "num_trades": len(trades_executed),
-            "buy_dates": buy_dates,
-            "sell_dates": sell_dates
-        }
-    except Exception as e:
-        return {"error": f"Ocorreu um erro inesperado durante o backtest: {e}"}
-
 def pagina_dividendos():
     """Renderiza a página de dividendos recebidos."""
     st.header("💰 Dividendos Recebidos")
     email_usuario = st.session_state.usuario_logado['email']
+    user_id = st.session_state.usuario_logado['id']
     
-    carteira_df = carregar_carteira_usuario(email_usuario)
-    if carteira_df.empty:
+    # Carrega dados da carteira
+    carteiras = db_manager.get_user_carteiras(user_id)
+    if not carteiras:
         st.info("Sua carteira está vazia. Adicione transações na aba 'Minha Carteira' para ver dividendos.")
         return
     
+    # Seletor de carteira
+    if len(carteiras) > 1:
+        lista_carteiras = {c['nome']: c['id'] for c in carteiras}
+        if 'carteira_selecionada_id' not in st.session_state or st.session_state.carteira_selecionada_id not in lista_carteiras.values():
+            st.session_state.carteira_selecionada_id = next(iter(lista_carteiras.values()))
+        
+        nome_carteira_selecionada = st.selectbox(
+            "Selecione a Carteira:",
+            options=lista_carteiras.keys(),
+            index=list(lista_carteiras.values()).index(st.session_state.carteira_selecionada_id),
+            key="dividendos_carteira_selector"
+        )
+        carteira_id = lista_carteiras[nome_carteira_selecionada]
+        st.session_state.carteira_selecionada_id = carteira_id
+    else:
+        carteira_id = carteiras[0]['id']
+    dados_carteira = calcular_dados_carteira(carteira_id)
+    
+    if dados_carteira.get("erro") == "Carteira vazia":
+        st.info("Sua carteira está vazia. Adicione transações na aba 'Minha Carteira' para ver dividendos.")
+        return
+    
+    carteira_df = dados_carteira.get('carteira_df')
+    if carteira_df is None:
+        st.error("Não foi possível carregar os dados de transações da carteira.")
+        return
+
+    posicao_atual_df = dados_carteira.get('posicao_atual_df')
+
     st.subheader("Resumo de Dividendos")
-    total_dividendos = _calcular_dividendos_recebidos(carteira_df, email_usuario)
-    st.metric("Total de Dividendos Recebidos", formatar_real(total_dividendos))
+    total_dividendos = dados_carteira.get('total_dividendos_recebidos', 0)
+    
+    # Calcula métricas de YoC para o resumo
+    yoc_medio = 0
+    dy_atual_medio = 0
+    total_dividendos_anuais_esperados = 0
+    ativos_com_dividendos = 0
+    
+    if posicao_atual_df is not None and not posicao_atual_df.empty:
+        yoc_valores = []
+        dy_valores = []
+        
+        for _, row in posicao_atual_df.iterrows():
+            ticker = row['ticker']
+            preco_medio = row['preco_medio_ponderado']
+            quantidade = row['quantidade_atual']
+            
+            try:
+                ticker_obj = yf.Ticker(ticker)
+                info = ticker_obj.info
+                
+                dividendo_anual = info.get('trailingAnnualDividendRate')
+                preco_atual = info.get('currentPrice') or info.get('regularMarketPrice')
+                
+                if dividendo_anual and dividendo_anual > 0 and preco_medio > 0:
+                    yoc = (dividendo_anual / preco_medio) * 100
+                    dy_atual = (dividendo_anual / preco_atual) * 100 if preco_atual and preco_atual > 0 else 0
+                    
+                    yoc_valores.append(yoc)
+                    dy_valores.append(dy_atual)
+                    total_dividendos_anuais_esperados += quantidade * dividendo_anual
+                    ativos_com_dividendos += 1
+            except:
+                continue
+        
+        if yoc_valores:
+            yoc_medio = sum(yoc_valores) / len(yoc_valores)
+            dy_atual_medio = sum(dy_valores) / len(dy_valores)
+    
+    # Exibe métricas em colunas
+    col1, col2, col3, col4 = st.columns(4)
+    
+    with col1:
+        st.metric("Total Dividendos Recebidos", formatar_real(total_dividendos))
+    
+    with col2:
+        if yoc_medio > 0:
+            st.metric("YoC Médio da Carteira", f"{yoc_medio:.2f}%")
+        else:
+            st.metric("YoC Médio da Carteira", "N/A")
+    
+    with col3:
+        if dy_atual_medio > 0:
+            diferenca_media = yoc_medio - dy_atual_medio
+            st.metric("DY Atual Médio", f"{dy_atual_medio:.2f}%", 
+                     delta=f"{diferenca_media:+.2f}% vs YoC", 
+                     delta_color="normal")
+        else:
+            st.metric("DY Atual Médio", "N/A")
+    
+    with col4:
+        if total_dividendos_anuais_esperados > 0:
+            st.metric("Dividendos Anuais Esperados", formatar_real(total_dividendos_anuais_esperados))
+        else:
+            st.metric("Dividendos Anuais Esperados", "N/A")
+    
+    # Seção Yield on Cost
+    st.markdown("---")
+    st.subheader("📈 Yield on Cost (YoC) por Ativo")
+    st.info("💡 O Yield on Cost mostra quanto você está recebendo de dividendos hoje baseado no preço que pagou originalmente.")
+    
+    # Calcula YoC para cada ativo da carteira
+    if posicao_atual_df is not None and not posicao_atual_df.empty:
+        yoc_data = []
+        
+        for _, row in posicao_atual_df.iterrows():
+            ticker = row['ticker']
+            preco_medio = row['preco_medio_ponderado']
+            quantidade = row['quantidade_atual']
+            
+            try:
+                # Busca dados do ativo
+                ticker_obj = yf.Ticker(ticker)
+                info = ticker_obj.info
+                
+                dividendo_anual = info.get('trailingAnnualDividendRate')
+                preco_atual = info.get('currentPrice') or info.get('regularMarketPrice')
+                
+                if dividendo_anual and dividendo_anual > 0 and preco_medio > 0:
+                    # Calcula YoC
+                    yoc = (dividendo_anual / preco_medio) * 100
+                    
+                    # Calcula DY atual para comparação
+                    dy_atual = (dividendo_anual / preco_atual) * 100 if preco_atual and preco_atual > 0 else 0
+                    
+                    # Diferença entre YoC e DY atual
+                    diferenca = yoc - dy_atual
+                    
+                    # Valor anual de dividendos baseado na posição atual
+                    dividendos_anuais_esperados = quantidade * dividendo_anual
+                    
+                    # Calcula dividendos já recebidos para este ticker
+                    dividendos_recebidos_ticker = 0
+                    try:
+                        transacoes_ticker = carteira_df[carteira_df['ticker'] == ticker].sort_values('data_compra')
+                        dividends_hist = obter_dividendos_historicos_cached(ticker)
+                        
+                        if not dividends_hist.empty:
+                            for div_date, div_amount in dividends_hist.items():
+                                div_date_naive = pd.to_datetime(div_date).tz_localize(None)
+                                posicao_acumulada = 0
+                                
+                                for _, transacao in transacoes_ticker.iterrows():
+                                    transacao_data = pd.to_datetime(transacao['data_compra'])
+                                    if transacao['tipo'] == 'Compra' and transacao_data <= div_date_naive:
+                                        posicao_acumulada += transacao['quantidade']
+                                    elif transacao['tipo'] == 'Venda' and transacao_data < div_date_naive:
+                                        posicao_acumulada -= transacao['quantidade']
+                                
+                                if posicao_acumulada > 0 and div_amount > 0.0001:
+                                    dividendos_recebidos_ticker += posicao_acumulada * div_amount
+                    except:
+                        dividendos_recebidos_ticker = 0
+                    
+                    # Preço médio descontando dividendos recebidos por ação
+                    dividendos_por_acao = dividendos_recebidos_ticker / quantidade if quantidade > 0 else 0
+                    preco_medio_liquido = preco_medio - dividendos_por_acao
+                    
+                    # Formata preço médio líquido com cor verde se negativo
+                    if preco_medio_liquido < 0:
+                        preco_liquido_formatado = f"<span style='color:green'>R$ {preco_medio_liquido:.2f}</span>"
+                    else:
+                        preco_liquido_formatado = f"R$ {preco_medio_liquido:.2f}"
+                    
+                    yoc_data.append({
+                        'Ticker': ticker.replace('.SA', ''),
+                        'Preço Médio Pago': f"R$ {preco_medio:.2f}",
+                        'Preço Médio Líquido': preco_liquido_formatado,
+                        'Preço Atual': f"R$ {preco_atual:.2f}" if preco_atual else "N/A",
+                        'Dividendo Anual': f"R$ {dividendo_anual:.4f}",
+                        'Yield on Cost': f"{yoc:.2f}%",
+                        'DY Atual': f"{dy_atual:.2f}%",
+                        'Diferença': f"{diferenca:+.2f}%",
+                        'Dividendos Anuais Esperados': f"R$ {dividendos_anuais_esperados:.2f}"
+                    })
+                    
+            except Exception as e:
+                # Em caso de erro, adiciona linha com dados limitados
+                yoc_data.append({
+                    'Ticker': ticker.replace('.SA', ''),
+                    'Preço Médio Pago': f"R$ {preco_medio:.2f}",
+                    'Preço Médio Líquido': f"R$ {preco_medio:.2f}",
+                    'Preço Atual': "N/A",
+                    'Dividendo Anual': "N/A",
+                    'Yield on Cost': "N/A",
+                    'DY Atual': "N/A",
+                    'Diferença': "N/A",
+                    'Dividendos Anuais Esperados': "N/A"
+                })
+        
+        if yoc_data:
+            df_yoc = pd.DataFrame(yoc_data)
+            # Exibe o DataFrame permitindo HTML para mostrar cores
+            st.markdown(df_yoc.to_html(escape=False, index=False), unsafe_allow_html=True)
+            
+            # Gráfico de YoC vs DY Atual
+            st.subheader("📊 Comparação YoC vs DY Atual")
+            
+            # Prepara dados para o gráfico
+            yoc_numerico = []
+            dy_numerico = []
+            tickers_grafico = []
+            
+            for item in yoc_data:
+                if item['Yield on Cost'] != 'N/A' and item['DY Atual'] != 'N/A':
+                    yoc_val = float(item['Yield on Cost'].replace('%', ''))
+                    dy_val = float(item['DY Atual'].replace('%', ''))
+                    yoc_numerico.append(yoc_val)
+                    dy_numerico.append(dy_val)
+                    tickers_grafico.append(item['Ticker'])
+            
+            if yoc_numerico and dy_numerico:
+                import plotly.graph_objects as go
+                
+                fig = go.Figure()
+                
+                # Adiciona barras para YoC
+                fig.add_trace(go.Bar(
+                    name='Yield on Cost',
+                    x=tickers_grafico,
+                    y=yoc_numerico,
+                    marker_color='lightblue'
+                ))
+                
+                # Adiciona barras para DY Atual
+                fig.add_trace(go.Bar(
+                    name='DY Atual',
+                    x=tickers_grafico,
+                    y=dy_numerico,
+                    marker_color='orange'
+                ))
+                
+                fig.update_layout(
+                    title='Yield on Cost vs Dividend Yield Atual',
+                    xaxis_title='Ativos',
+                    yaxis_title='Rendimento (%)',
+                    barmode='group',
+                    height=400
+                )
+                
+                st.plotly_chart(fig, use_container_width=True)
+            
+            # Explicação do YoC
+            with st.expander("ℹ️ Como interpretar o Yield on Cost"):
+                st.markdown("""
+                **Yield on Cost (YoC)** é uma métrica que mostra o rendimento atual dos dividendos baseado no preço que você pagou originalmente pelas ações.
+                
+                **Colunas da tabela:**
+                - **Preço Médio Pago**: Preço médio ponderado das suas compras
+                - **Preço Médio Líquido**: Preço médio descontando os dividendos já recebidos por ação
+                - **Preço Atual**: Cotação atual do ativo
+                - **Yield on Cost**: Rendimento baseado no preço original de compra
+                
+                **Como interpretar:**
+                - **YoC > DY Atual**: Você comprou as ações por um preço melhor que o atual, ou a empresa aumentou os dividendos
+                - **YoC < DY Atual**: O preço das ações subiu mais que o crescimento dos dividendos, ou você comprou caro
+                - **Preço Líquido < Preço Pago**: Os dividendos já "pagaram" parte do seu investimento original
+                
+                **Exemplo:**
+                - Você comprou ITUB4 por R$ 25,00
+                - Já recebeu R$ 3,00 de dividendos por ação ao longo do tempo
+                - Preço Líquido = R$ 22,00 (25,00 - 3,00)
+                - Hoje a ação vale R$ 30,00 e paga R$ 2,00 de dividendo anual
+                - Seu YoC = (2,00 ÷ 25,00) × 100 = 8,0%
+                - DY Atual = (2,00 ÷ 30,00) × 100 = 6,7%
+                - **Interpretação**: Seu custo real é R$ 22,00 pois os dividendos já "pagaram" R$ 3,00 do investimento
+                
+                **Cores no gráfico:**
+                - **Azul claro**: Yield on Cost (baseado no seu preço de compra)
+                - **Laranja**: Dividend Yield atual (baseado no preço atual da ação)
+                """)
+        else:
+            st.info("Não foi possível calcular o Yield on Cost para os ativos da carteira.")
+    else:
+        st.info("Nenhum ativo encontrado na carteira atual.")
     
     st.markdown("---")
 
-    st.subheader("Detalhamento por Ativo")
+    st.subheader("📊 Detalhamento de Dividendos por Ativo")
     
     all_tickers = carteira_df['ticker'].unique().tolist()
     dividendos_por_ativo = []
@@ -3873,16 +4839,21 @@ def pagina_dividendos():
         st.dataframe(df_dividendos, use_container_width=True, hide_index=True)
         
         # Gráfico por ticker
-        st.subheader("Dividendos por Ativo")
+        st.subheader("📊 Distribuição de Dividendos por Ativo")
         df_por_ticker = df_dividendos.groupby('Ticker')['Total Recebido'].apply(lambda x: x.str.replace('R$ ', '').str.replace(',', '').astype(float).sum()).reset_index()
         df_por_ticker['Total Recebido'] = df_por_ticker['Total Recebido'].apply(lambda x: f"R$ {x:.2f}")
         
         fig_pie = px.pie(df_por_ticker, values=df_por_ticker['Total Recebido'].str.replace('R$ ', '').str.replace(',', '').astype(float), 
-                        names='Ticker', title='Distribuição de Dividendos por Ativo')
+                        names='Ticker', title='Distribuição de Dividendos Recebidos por Ativo')
         st.plotly_chart(fig_pie, use_container_width=True)
+        
+        # Adiciona informações sobre o total
+        total_dividendos_tabela = df_por_ticker['Total Recebido'].str.replace('R$ ', '').str.replace(',', '').astype(float).sum()
+        st.info(f"💰 **Total geral de dividendos recebidos:** {formatar_real(total_dividendos_tabela)}")
     else:
         st.info("Nenhum dividendo encontrado para os ativos da sua carteira.")
     
+    # Adiciona rodapé
     st.markdown("""
     <p style='text-align: center; font-size: 0.8em;'>
         <a href='https://github.com/leandrovcorrea' target='_blank' style='color: blue; text-decoration: none; display: inline-flex; align-items: center;'>
@@ -3894,102 +4865,29 @@ def pagina_dividendos():
     </p>
     """, unsafe_allow_html=True)
 
-def pagina_backtesting():
-    st.header("🧪 Backtesting de Estratégias")
-    st.info("Esta página permite testar estratégias de investimento com base em dados históricos.")
+def criar_usuario_teste():
+    """Cria o usuário de teste se não existir."""
+    try:
+        # Verifica se o usuário de teste já existe
+        if not autenticar_usuario("teste@dinheirosmart.com", "teste123"):
+            # Cria o usuário de teste
+            from datetime import date
+            salvar_usuario("teste@dinheirosmart.com", "teste123", "Usuário Teste", date(1990, 1, 1))
+            
+            # Cria uma carteira para o usuário de teste
+            dados_usuario = obter_dados_usuario("teste@dinheirosmart.com")
+            if dados_usuario:
+                user_id = dados_usuario['id']
+                # Cria carteira padrão
+                db_manager.create_carteira(user_id, "Carteira Teste")
+    except Exception:
+        pass  # Ignora erros na criação do usuário de teste
 
-    st.subheader("Configuração da Estratégia (Média Móvel Crossover)")
-
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        ticker = st.text_input("Ticker do Ativo", value="PETR4.SA", help="Ex: PETR4.SA, AAPL").upper()
-    with col2:
-        initial_capital = st.number_input("Capital Inicial (R$)", min_value=100.0, value=10000.0, step=100.0)
-    with col3:
-        short_ma_period = st.number_input("Período da Média Móvel Curta", min_value=5, value=20, step=1)
-    
-    col4, col5, col6 = st.columns(3)
-    with col4:
-        long_ma_period = st.number_input("Período da Média Móvel Longa", min_value=10, value=50, step=1)
-    with col5:
-        start_date = st.date_input("Data de Início", value=datetime(2020, 1, 1), max_value=datetime.now(), format="DD/MM/YYYY")
-    with col6:
-        end_date = st.date_input("Data de Fim", value=datetime.now(), max_value=datetime.now(), format="DD/MM/YYYY")
-
-    if st.button("Executar Backtest", type="primary", use_container_width=True):
-        if short_ma_period >= long_ma_period:
-            st.error("O período da Média Móvel Curta deve ser menor que o período da Média Móvel Longa.")
-        elif start_date >= end_date:
-            st.error("A data de início deve ser anterior à data de fim.")
-        else:
-            with st.spinner("Executando backtest..."):
-                results = run_ma_crossover_backtest(ticker, start_date, end_date, short_ma_period, long_ma_period, initial_capital)
-
-            if "error" in results:
-                st.error(f"Erro no Backtest: {results['error']}")
-            else:
-                st.subheader("Resultados do Backtest")
-                col_res1, col_res2, col_res3 = st.columns(3)
-                with col_res1:
-                    st.metric("Capital Inicial", formatar_real(results['initial_capital']))
-                with col_res2:
-                    st.metric("Capital Final", formatar_real(results['final_portfolio_value']))
-                with col_res3:
-                    st.metric("Retorno Total", f"{results['total_return']:,.2f}%")
-                
-                st.metric("Número de Trades", results['num_trades'])
-
-                st.subheader("Gráfico de Preços e Sinais")
-                fig_price = px.line(results['df'], x=results['df'].index, y=['Close', 'SMA_Short', 'SMA_Long'],
-                                    title=f"Preço do Ativo e Médias Móveis ({ticker})",
-                                    labels={'value': 'Preço (R$)', 'index': 'Data'})
-                
-                # Add buy signals
-                if results['buy_dates']:
-                    # Ensure buy_dates are in the DataFrame index
-                    valid_buy_dates = [d for d in results['buy_dates'] if d in results['df'].index]
-                    if valid_buy_dates:
-                        fig_price.add_scatter(x=valid_buy_dates, y=results['df'].loc[valid_buy_dates, 'Close'],
-                                            mode='markers', marker=dict(symbol='triangle-up', size=10, color='green'),
-                                            name='Compra')
-                # Add sell signals
-                if results['sell_dates']:
-                    # Ensure sell_dates are in the DataFrame index
-                    valid_sell_dates = [d for d in results['sell_dates'] if d in results['df'].index]
-                    if valid_sell_dates:
-                        fig_price.add_scatter(x=valid_sell_dates, y=results['df'].loc[valid_sell_dates, 'Close'],
-                                            mode='markers', marker=dict(symbol='triangle-down', size=10, color='red'),
-                                            name='Venda')
-                
-                fig_price.update_layout(hovermode="x unified")
-                st.plotly_chart(fig_price, use_container_width=True)
-
-                st.subheader("Evolução do Patrimônio")
-                fig_portfolio = px.line(results['portfolio_df'], x=results['portfolio_df'].index, y='Portfolio Value',
-                                        title="Evolução do Valor da Carteira",
-                                        labels={'value': 'Valor (R$)', 'index': 'Data'})
-                fig_portfolio.update_layout(hovermode="x unified")
-                st.plotly_chart(fig_portfolio, use_container_width=True)
-
-                st.subheader("Detalhes dos Trades")
-                trades_df = pd.DataFrame(results['trades_executed'])
-                if not trades_df.empty:
-                    st.dataframe(trades_df, use_container_width=True)
-                else:
-                    st.info("Nenhum trade foi executado durante o período do backtest.")
-    st.markdown("""
-    <p style='text-align: center; font-size: 0.8em;'>
-        <a href='https://github.com/leandrovcorrea' target='_blank' style='color: blue; text-decoration: none; display: inline-flex; align-items: center;'>
-            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" style="margin-right: 5px;">
-                <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38C13.71 14.53 16 11.54 16 8c0-4.42-3.58-8-8-8"/>
-            </svg>
-            Criado por Leandrovcorrea
-        </a>
-    </p>
-    """, unsafe_allow_html=True)
- 
 def main():
     st.set_page_config(page_title="Dinheiro $mart", layout="wide", page_icon="💰")
+    
+    # Cria usuário de teste automaticamente
+    criar_usuario_teste()
     
     # Inicialização do estado da sessão (DEVE SER PRIMEIRO)
     if 'usuario_logado' not in st.session_state: st.session_state.usuario_logado = None
@@ -4111,7 +5009,9 @@ def main():
             "👁️ Lista de Acompanhamento", 
             "📊 Analisar Ações", 
             "📈 Análise do Mercado", 
-            "🧪 Testar Estratégias", 
+            "🧪 Testar Estratégias",
+            "🧮 Renda Fixa",
+            "🔥 Juros Compostos",
             "❓ Ajuda e Tutorial"
         ]
         
@@ -4122,20 +5022,20 @@ def main():
             elif st.session_state.redirect_to_tab == "portfolio":
                 st.session_state.active_tab = 1
             elif st.session_state.redirect_to_tab == "help":
-                st.session_state.active_tab = 7
+                st.session_state.active_tab = 9 # Adjusted index
             del st.session_state.redirect_to_tab
  
-        tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs(tab_names)
+        tabs = st.tabs(tab_names)
  
-        with tab1: 
+        with tabs[0]: 
             from ui_components import show_welcome_card, show_feature_cards
             show_welcome_card()
             show_feature_cards()
             pagina_dashboard()
-        with tab2: pagina_carteira()
-        with tab3: pagina_dividendos()
-        with tab4: pagina_watchlist()
-        with tab5: 
+        with tabs[1]: pagina_carteira()
+        with tabs[2]: pagina_dividendos()
+        with tabs[3]: pagina_watchlist()
+        with tabs[4]: 
             analysis_mode = st.selectbox(
                 "Escolha o tipo de análise:",
                 ["📊 Análise Fundamentalista", "🤖 Análise com Inteligência Artificial"]
@@ -4146,118 +5046,60 @@ def main():
                     # Verificar se sklearn está instalado
                     try:
                         import sklearn
-                        from ml_predictor import show_ml_analysis
-                        show_ml_analysis()
+                        from ml_predictor import show_ml_portfolio_analysis
+                        show_ml_portfolio_analysis()
                     except ImportError:
-                        st.error("📦 Biblioteca sklearn não encontrada.")
-                        if st.button("💾 Instalar scikit-learn agora", key="install_sklearn_analysis"):
-                            with st.spinner("Instalando scikit-learn..."):
-                                import subprocess
-                                try:
-                                    subprocess.check_call(["pip", "install", "scikit-learn"])
-                                    st.success("scikit-learn instalado com sucesso! Reinicie o aplicativo para usar os recursos de IA.")
-                                    st.info("Clique no botão abaixo para recarregar a página.")
-                                    if st.button("🔄 Recarregar página", key="reload_after_sklearn_install"):
-                                        st.rerun()
-                                except Exception as e:
-                                    st.error(f"Erro ao instalar scikit-learn: {e}")
-                                    st.info("Tente instalar manualmente com 'pip install scikit-learn' no terminal.")
-                        st.info("Enquanto isso, você pode usar a análise fundamentalista abaixo.")
+                        st.error("📦 Biblioteca 'scikit-learn' não encontrada para recursos de IA.")
+                        st.info("Você pode instalá-la com: pip install scikit-learn")
                         pagina_analise()
                 except Exception as e:
                     st.error(f"Erro ao carregar módulos de IA: {e}")
                     pagina_analise()
             else:
                 pagina_analise()
-        with tab6: 
-            market_mode = st.selectbox(
-                "Tipo de análise de mercado:",
-                ["📈 Análise Tradicional", "🤖 Análise IA da Carteira"]
-            )
-            
-            if "IA da Carteira" in market_mode:
-                try:
-                    # Verificar se sklearn está instalado
-                    try:
-                        import sklearn
-                        from ml_predictor import show_ml_portfolio_analysis
-                        show_ml_portfolio_analysis()
-                    except ImportError:
-                        st.error("📦 Biblioteca sklearn não encontrada.")
-                        if st.button("💾 Instalar scikit-learn agora", key="install_sklearn_market"):
-                            with st.spinner("Instalando scikit-learn..."):
-                                import subprocess
-                                try:
-                                    subprocess.check_call(["pip", "install", "scikit-learn"])
-                                    st.success("scikit-learn instalado com sucesso! Reinicie o aplicativo para usar os recursos de IA.")
-                                    st.info("Clique no botão abaixo para recarregar a página.")
-                                    if st.button("🔄 Recarregar página", key="reload_after_sklearn_install_market"):
-                                        st.rerun()
-                                except Exception as e:
-                                    st.error(f"Erro ao instalar scikit-learn: {e}")
-                                    st.info("Tente instalar manualmente com 'pip install scikit-learn' no terminal.")
-                        st.info("Enquanto isso, você pode usar a análise tradicional abaixo.")
-                        try:
-                            from carteira_widget import render_analise_carteira
-                            render_analise_carteira()
-                        except ImportError:
-                            st.error("Arquivo carteira_widget.py não encontrado")
-                        except Exception as e:
-                            st.error(f"Erro ao carregar widget: {e}")
-                except Exception as e:
-                    st.error(f"Erro ao carregar módulos de IA: {e}")
-                    try:
-                        from carteira_widget import render_analise_carteira
-                        render_analise_carteira()
-                    except ImportError:
-                        st.error("Arquivo carteira_widget.py não encontrado")
-                    except Exception as e:
-                        st.error(f"Erro ao carregar widget: {e}")
+        with tabs[5]: 
+            try:
+                from market_analysis import render_market_analysis, render_sector_analysis
+                
+                analysis_type = st.radio(
+                    "Selecione a Análise:",
+                    ["Visão Geral do Mercado", "Análise Setorial"],
+                    horizontal=True,
+                    label_visibility="collapsed"
+                )
+
+                if analysis_type == "Visão Geral do Mercado":
+                    render_market_analysis()
+                else:
+                    render_sector_analysis()
+
+            except ImportError:
+                st.error("Módulo de análise de mercado (market_analysis.py) não encontrado.")
+            except Exception as e:
+                st.error(f"Ocorreu um erro ao carregar a análise de mercado: {e}")
+
+        with tabs[6]: 
+            try:
+                from backtesting_avancado import pagina_backtesting_avancado
+                pagina_backtesting_avancado()
+            except ImportError:
+                st.error("Módulo de backtesting avançado (backtesting_avancado.py) não encontrado.")
+            except Exception as e:
+                st.error(f"Ocorreu um erro ao carregar o backtesting: {e}")
+        
+        with tabs[7]:
+            if RENDA_FIXA_AVAILABLE:
+                render_renda_fixa_calculator()
             else:
-                try:
-                    from carteira_widget import render_analise_carteira
-                    render_analise_carteira()
-                except ImportError:
-                    st.error("Arquivo carteira_widget.py não encontrado")
-                except Exception as e:
-                    st.error(f"Erro ao carregar widget: {e}")
-        with tab7: 
-            backtest_mode = st.selectbox(
-                "Tipo de backtesting:",
-                ["📈 Estratégias Tradicionais", "🤖 Estratégias com IA"]
-            )
-            
-            if "IA" in backtest_mode:
-                try:
-                    # Verificar se sklearn está instalado
-                    try:
-                        import sklearn
-                        from ml_strategies import show_ml_backtesting, show_ai_insights
-                        show_ml_backtesting()
-                        st.markdown("---")
-                        show_ai_insights()
-                    except ImportError:
-                        st.error("📦 Biblioteca sklearn não encontrada.")
-                        if st.button("💾 Instalar scikit-learn agora", key="install_sklearn_backtest"):
-                            with st.spinner("Instalando scikit-learn..."):
-                                import subprocess
-                                try:
-                                    subprocess.check_call(["pip", "install", "scikit-learn"])
-                                    st.success("scikit-learn instalado com sucesso! Reinicie o aplicativo para usar os recursos de IA.")
-                                    st.info("Clique no botão abaixo para recarregar a página.")
-                                    if st.button("🔄 Recarregar página", key="reload_after_sklearn_install_backtest"):
-                                        st.rerun()
-                                except Exception as e:
-                                    st.error(f"Erro ao instalar scikit-learn: {e}")
-                                    st.info("Tente instalar manualmente com 'pip install scikit-learn' no terminal.")
-                        st.info("Enquanto isso, você pode usar as estratégias tradicionais abaixo.")
-                        pagina_backtesting()
-                except Exception as e:
-                    st.error(f"Erro ao carregar módulos de IA: {e}")
-                    pagina_backtesting()
+                st.error("Módulo da calculadora de renda fixa não disponível.")
+
+        with tabs[8]:
+            if JUROS_COMPOSTOS_AVAILABLE:
+                render_juros_compostos_calculator()
             else:
-                pagina_backtesting()
-        with tab8: 
+                st.error("Módulo da calculadora de juros compostos não disponível.")
+
+        with tabs[9]: 
             st.markdown("""
                 <div style="text-align: center; padding: 2rem; background: #f8fafc; border-radius: 15px; margin-bottom: 2rem;">
                     <h2 style="color: #1e40af;">🎓 Central de Ajuda</h2>

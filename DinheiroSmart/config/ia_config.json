@@ -1,0 +1,56 @@
+{
+  "blacklist": {
+    "recuperacao_judicial": [
+      "AMER3.SA",
+      "OIBR3.SA", 
+      "OIBR4.SA",
+      "LIGT3.SA",
+      "PDGR3.SA",
+      "CRDE3.SA"
+    ],
+    "alto_risco": [
+      "GOLL4.SA",
+      "CVCB3.SA", 
+      "SMLS3.SA",
+      "IRBR3.SA",
+      "GFSA3.SA",
+      "AZUL4.SA",
+      "TCSA3.SA",
+      "HBOR3.SA"
+    ]
+  },
+  "pesos_indicadores": {
+    "pl_baixo": 25,
+    "pl_medio": 15,
+    "pl_alto_penalidade": -20,
+    "roe_excelente": 20,
+    "roe_bom": 10,
+    "roe_ruim": -15,
+    "dy_fii_excelente": 25,
+    "dy_fii_bom": 15,
+    "dy_fii_ruim": -20,
+    "dy_acao_bom": 15,
+    "dy_acao_medio": 10
+  },
+  "limites": {
+    "pl_baixo": 8,
+    "pl_medio": 15,
+    "pl_alto": 30,
+    "roe_excelente": 0.20,
+    "roe_bom": 0.15,
+    "roe_ruim": 0.05,
+    "dy_fii_excelente": 0.10,
+    "dy_fii_bom": 0.08,
+    "dy_fii_ruim": 0.06,
+    "dy_acao_bom": 0.08,
+    "dy_acao_medio": 0.05,
+    "roe_critico": -0.5,
+    "pl_invalido_min": 0,
+    "pl_invalido_max": 500
+  },
+  "distribuicao": {
+    "score_minimo": 1,
+    "percentual_minimo": 5,
+    "percentual_maximo": 40
+  }
+}

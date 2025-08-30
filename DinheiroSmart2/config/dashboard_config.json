@@ -1,0 +1,187 @@
+{
+  "widgets_disponiveis": {
+    "metricas_basicas": {
+      "nome": "📊 Métricas Básicas",
+      "descricao": "Patrimônio, resultado, dividendos",
+      "ativo": true,
+      "ordem": 1
+    },
+    "metricas_avancadas": {
+      "nome": "📈 Métricas Avançadas", 
+      "descricao": "ROI, Sharpe, volatilidade, drawdown",
+      "ativo": false,
+      "ordem": 2
+    },
+    "alertas": {
+      "nome": "🚨 Alertas Inteligentes",
+      "descricao": "Rebalanceamento, performance, concentração",
+      "ativo": true,
+      "ordem": 3
+    },
+    "grafico_risco_retorno": {
+      "nome": "⚖️ Risco vs Retorno",
+      "descricao": "Análise de risco e retorno por ativo",
+      "ativo": true,
+      "ordem": 4
+    },
+    "correlacao": {
+      "nome": "🔗 Correlação de Ativos",
+      "descricao": "Heatmap de correlação entre ativos",
+      "ativo": true,
+      "ordem": 5
+    },
+    "distribuicao": {
+      "nome": "🥧 Distribuição da Carteira",
+      "descricao": "Gráficos de pizza atual vs ideal",
+      "ativo": true,
+      "ordem": 6
+    },
+    "treemap": {
+      "nome": "🌳 Treemap Setorial",
+      "descricao": "Visualização hierárquica por setores",
+      "ativo": true,
+      "ordem": 7
+    },
+    "noticias": {
+      "nome": "📰 Notícias do Mercado",
+      "descricao": "Últimas notícias financeiras",
+      "ativo": true,
+      "ordem": 8
+    },
+    "evolucao_patrimonio": {
+      "nome": "📉 Evolução do Patrimônio",
+      "descricao": "Gráfico de evolução vs benchmarks",
+      "ativo": true,
+      "ordem": 9
+    }
+  },
+  "temas": {
+    "light": {
+      "nome": "☀️ Claro",
+      "cores": {
+        "primaria": "#2E86AB",
+        "secundaria": "#A23B72", 
+        "sucesso": "#28a745",
+        "erro": "#dc3545",
+        "aviso": "#ffc107",
+        "info": "#17a2b8",
+        "fundo": "#ffffff",
+        "texto": "#333333"
+      }
+    },
+    "dark": {
+      "nome": "🌙 Escuro",
+      "cores": {
+        "primaria": "#4A90E2",
+        "secundaria": "#E94B3C",
+        "sucesso": "#5CB85C", 
+        "erro": "#D9534F",
+        "aviso": "#F0AD4E",
+        "info": "#5BC0DE",
+        "fundo": "#1E1E1E",
+        "texto": "#FFFFFF"
+      }
+    },
+    "colorful": {
+      "nome": "🌈 Colorido",
+      "cores": {
+        "primaria": "#FF6B6B",
+        "secundaria": "#4ECDC4",
+        "sucesso": "#45B7D1",
+        "erro": "#F9CA24",
+        "aviso": "#F0932B",
+        "info": "#6C5CE7",
+        "fundo": "#FFFFFF",
+        "texto": "#2D3436"
+      }
+    }
+  },
+  "layouts": {
+    "padrao": {
+      "nome": "📱 Padrão",
+      "colunas_desktop": 4,
+      "colunas_tablet": 2,
+      "colunas_mobile": 1,
+      "espacamento": "normal"
+    },
+    "compacto": {
+      "nome": "📦 Compacto",
+      "colunas_desktop": 6,
+      "colunas_tablet": 3,
+      "colunas_mobile": 2,
+      "espacamento": "pequeno"
+    },
+    "expandido": {
+      "nome": "📺 Expandido",
+      "colunas_desktop": 3,
+      "colunas_tablet": 2,
+      "colunas_mobile": 1,
+      "espacamento": "grande"
+    }
+  },
+  "configuracoes_padrao": {
+    "tema": "light",
+    "layout": "padrao",
+    "widgets_ativos": [
+      "metricas_basicas",
+      "alertas", 
+      "grafico_risco_retorno",
+      "correlacao",
+      "distribuicao",
+      "noticias"
+    ],
+    "auto_refresh": true,
+    "refresh_interval": 300,
+    "mostrar_tooltips": true,
+    "animacoes": true
+  },
+  "alertas_config": {
+    "rebalanceamento": {
+      "ativo": true,
+      "threshold": 5.0,
+      "severidade": "warning"
+    },
+    "performance_negativa": {
+      "ativo": true,
+      "threshold": -20.0,
+      "severidade": "error"
+    },
+    "performance_positiva": {
+      "ativo": true,
+      "threshold": 50.0,
+      "severidade": "success"
+    },
+    "concentracao": {
+      "ativo": true,
+      "threshold": 40.0,
+      "severidade": "warning"
+    },
+    "diversificacao": {
+      "ativo": true,
+      "min_ativos": 5,
+      "severidade": "info"
+    }
+  },
+  "metricas_config": {
+    "formato_moeda": "BRL",
+    "casas_decimais": 2,
+    "separador_milhares": ".",
+    "separador_decimal": ",",
+    "mostrar_variacao_percentual": true,
+    "mostrar_valores_absolutos": true
+  },
+  "graficos_config": {
+    "altura_padrao": 400,
+    "altura_grande": 600,
+    "cores_personalizadas": true,
+    "animacoes": true,
+    "tooltips_detalhados": true,
+    "exportar_imagens": true
+  },
+  "cache_config": {
+    "ttl_cotacoes": 300,
+    "ttl_noticias": 3600,
+    "ttl_correlacoes": 1800,
+    "ttl_metricas": 600
+  }
+}
